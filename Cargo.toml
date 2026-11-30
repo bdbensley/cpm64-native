@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kernel",
+    "crates/cpmfs",
+    "crates/bios",
+    "crates/bdos",
+    "crates/ccp",
+    "crates/cpm64-sys",
+    "crates/hello",
+    "crates/runner",
+    "tools/mkdisk",
+    "tools/mkinstall",
+]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

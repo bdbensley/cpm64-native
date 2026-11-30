@@ -1,0 +1,10 @@
+[package]
+name = "bdos"
+version = "0.1.0"
+edition = "2021"
+description = "CP/M 2.2 BDOS (Basic Disk Operating System), native 64-bit Rust"
+
+[dependencies]
+cpmfs = { path = "../cpmfs" }
+
+[dev-dependencies]

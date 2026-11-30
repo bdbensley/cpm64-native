@@ -1,0 +1,10 @@
+[package]
+name = "cpmfs"
+version = "0.1.0"
+edition = "2021"
+description = "CP/M filesystem for the bare-metal 64-bit CP/M OS (no_std + alloc)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "cpmfs"
+path = "src/lib.rs"

@@ -1,0 +1,7 @@
+[package]
+name = "ccp"
+version = "0.1.0"
+edition = "2021"
+description = "CCP (Console Command Processor) for the native 64-bit CP/M OS"
+
+[dependencies]

@@ -1,0 +1,13 @@
+[package]
+name = "mkdisk"
+version = "0.1.0"
+edition = "2021"
+description = "Build an 8 MiB CPM64FS disk image seeded with sample files"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "mkdisk"
+path = "src/main.rs"
+
+[dependencies]
+cpmfs = { path = "../../crates/cpmfs" }

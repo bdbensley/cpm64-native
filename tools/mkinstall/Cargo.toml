@@ -1,0 +1,13 @@
+[package]
+name = "mkinstall"
+version = "0.1.0"
+edition = "2021"
+description = "Build a single install image: UEFI boot image + CP/M filesystem at a fixed LBA offset"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "mkinstall"
+path = "src/main.rs"
+
+[dependencies]
+cpmfs = { path = "../../crates/cpmfs" }
