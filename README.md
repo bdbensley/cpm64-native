@@ -429,3 +429,10 @@ disk = volatile (files are lost on reboot).
   disk). Real-machine testing (firmware USB boot, SATA IDE/legacy
   mode) still to be done by a human with hardware.
 * Multi-drive support (ATA secondary channel, more than one disk).
+
+## License
+
+CP/M64-native is dual-licensed under the MIT License and the Apache
+License, Version 2.0. You may use, modify, and distribute it under
+the terms of either license — see `LICENSE-MIT` and `LICENSE-APACHE`.
+Copyright (c) 2026 Brett Bensley.
