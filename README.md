@@ -87,6 +87,13 @@ This produces `disk/hello.bin`, `disk/cpm.img` (8 MiB CP/M disk),
 install image — boot image + CP/M disk in one GPT disk, see
 [Install on real hardware](#install-on-real-hardware)).
 
+Prebuilt disk images are attached to each
+[GitHub release](https://github.com/bdbensley/cpm64-native/releases)
+(`install.img`, `boot.img`, `cpm.img`, plus an install zip with the
+scripts) — they are release assets, not in git, since `install.img`
+exceeds GitHub's 100 MiB file limit. A source ZIP download therefore
+has no `disk/` images; grab them from the release or build them.
+
 ## Run
 
 ```sh
