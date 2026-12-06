@@ -13,9 +13,15 @@
 //!   are offsets into it.
 //! * The DMA address is a 64-bit address, set with function 26. The
 //!   default DMA for a program is load_address + 0x80 (0x400080).
-//! * There is a single disk in v1. Drive letters A:-P: are accepted by
-//!   select-disk and by FCBs, but they all map to the one mounted disk.
-//!   The CCP's `B:` prompt works; files are the same on every drive.
+//! * The BDOS owns a 26-entry drive table (A:-Z:). Each populated
+//!   slot holds its own mounted [`cpmfs::CpmFs`]; empty slots are
+//!   simply absent drives. The FCB drive byte is honored everywhere:
+//!   0 = current drive, 1 = A:, ..., 26 = Z:. Selecting or first
+//!   accessing a drive logs it in (mounts it and rebuilds its
+//!   allocation bitmap); the login vector (function 24) is a native
+//!   32-bit extension whose low 16 bits keep the CP/M 2.2 A:-P:
+//!   meaning. Function 37 (reset drives) logs the masked drives back
+//!   out so the next access re-reads the disk.
 //! * The disk map in directory entries is filled from the real block
 //!   list (cpmfs tracks it), but the BDOS does not use it for I/O —
 //!   file offsets are computed from extent/record numbers.
@@ -50,11 +56,106 @@ pub enum BdosAction {
     WarmBoot,
 }
 
+/// Number of drive slots in the BDOS drive table: A: through Z:.
+pub const MAX_DRIVES: usize = 26;
+
+/// CP/M64-native OS version (the BDOS crate version). BDOS function
+/// 12 still reports the CP/M compatibility level (0x0022 = CP/M 2.2);
+/// this is the native OS release version.
+pub const OS_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What backs a drive slot. The BDOS only needs the label for
+/// reporting (e.g. the CCP's DRIVES command); all kinds behave the
+/// same through the [`cpmfs::Disk`] trait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveKind {
+    /// A disk on the ATA (IDE) bus, CP/M filesystem at sector 0.
+    Ata,
+    /// A CP/M filesystem at a fixed offset/partition on a larger disk.
+    Partition,
+    /// A RAM disk (volatile; contents lost on reboot).
+    Ram,
+    /// Backing store not described (host tests, legacy single disk).
+    Unknown,
+}
+
+impl DriveKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            DriveKind::Ata => "ATA disk",
+            DriveKind::Partition => "ATA partition",
+            DriveKind::Ram => "RAM disk",
+            DriveKind::Unknown => "disk",
+        }
+    }
+}
+
+/// One populated slot of the drive table: a mounted filesystem plus
+/// its login / read-only state.
+pub struct Drive<'a, D: Disk + ?Sized> {
+    pub fs: CpmFs<'a, D>,
+    pub kind: DriveKind,
+    pub label: &'static str,
+    logged_in: bool,
+    read_only: bool,
+}
+
+impl<'a, D: Disk + ?Sized> Drive<'a, D> {
+    pub fn new(fs: CpmFs<'a, D>, kind: DriveKind, label: &'static str) -> Self {
+        Self { fs, kind, label, logged_in: false, read_only: false }
+    }
+
+    pub fn is_logged_in(&self) -> bool {
+        self.logged_in
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Log the drive in: (re)mount it so the allocation bitmap is
+    /// rebuilt from the directory on the disk. Idempotent.
+    pub fn login(&mut self) -> Result<(), FsError> {
+        if !self.logged_in {
+            self.fs.mount()?;
+            self.logged_in = true;
+        }
+        Ok(())
+    }
+
+    /// Log the drive out (BDOS reset-drive semantics): the next
+    /// access re-mounts it, and any read-only status is cleared.
+    pub fn reset(&mut self) {
+        self.logged_in = false;
+        self.read_only = false;
+    }
+}
+
+/// Snapshot of one drive slot, for reporting (CCP DRIVES command).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriveInfo {
+    pub kind: DriveKind,
+    pub label: &'static str,
+    pub logged_in: bool,
+    pub read_only: bool,
+}
+
+/// The BDOS drive table: 26 slots, A: (index 0) through Z: (25).
+pub type DriveTable<'a, D> = [Option<Drive<'a, D>>; MAX_DRIVES];
+
+/// An empty drive table (all slots absent).
+pub fn empty_drive_table<'a, D: Disk + ?Sized>() -> DriveTable<'a, D> {
+    core::array::from_fn(|_| None)
+}
+
 /// Result of a BDOS dispatch: A register, HL register, and action.
+/// HL is 32 bits wide in this native ABI (the login / read-only
+/// vectors need 26 bits); the low 16 bits keep their CP/M 2.2
+/// meaning, so existing programs reading a 16-bit HL are unaffected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BdosResult {
     pub a: u8,
-    pub hl: u16,
+    pub hl: u32,
     pub action: BdosAction,
 }
 
@@ -62,7 +163,7 @@ impl BdosResult {
     fn ok(a: u8) -> Self {
         Self { a, hl: 0, action: BdosAction::Continue }
     }
-    fn ok_hl(a: u8, hl: u16) -> Self {
+    fn ok_hl(a: u8, hl: u32) -> Self {
         Self { a, hl, action: BdosAction::Continue }
     }
     fn warm_boot() -> Self {
@@ -192,20 +293,26 @@ impl Fcb {
 }
 
 /// The BDOS. Generic over the disk type and console type so host tests
-/// can use a RAM disk and a fake console.
+/// can use RAM disks and a fake console. All populated drives share
+/// the disk type `D` (in the kernel, `dyn Disk + Send`, so ATA and
+/// RAM disks sit in the same table).
 pub struct Bdos<'a, D: Disk + ?Sized, C: Console + ?Sized> {
-    pub fs: CpmFs<'a, D>,
+    /// The drive table: A: (0) through Z: (25). Empty slots are
+    /// absent drives; selecting or accessing one is an error.
+    pub drives: DriveTable<'a, D>,
     pub console: &'a mut C,
     /// Base added to every address the BDOS dereferences. 0 in the kernel
     /// (absolute virtual addresses); a test buffer's address in tests.
     pub mem_base: u64,
     pub dma: u64,
-    pub current_disk: u8, // 0 = A
+    pub current_disk: u8, // 0 = A, ..., 25 = Z
     pub user: u8,
     /// SEARCH FIRST/NEXT state: full match list (one DirEntry per extent),
-    /// the index of the next entry to return, and the start index of the
-    /// batch currently in the DMA buffer (4 entries per batch).
+    /// the drive the search ran on, the index of the next entry to
+    /// return, and the start index of the batch currently in the DMA
+    /// buffer (4 entries per batch).
     search_results: Vec<DirEntry>,
+    search_drive: u8,
     search_pos: usize,
     search_batch_start: usize,
 }
@@ -221,18 +328,132 @@ pub const PROGRAM_ENTRY: u64 = 0x400100;
 pub const DEFAULT_DMA: u64 = PROGRAM_BASE + 0x80;
 
 impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
+    /// Single-disk constructor (legacy): the filesystem becomes A:.
     pub fn new(fs: CpmFs<'a, D>, console: &'a mut C, mem_base: u64) -> Self {
-        Self {
-            fs,
+        let mut drives = empty_drive_table();
+        drives[0] = Some(Drive::new(fs, DriveKind::Unknown, "drive A"));
+        Self::with_drives(drives, console, mem_base)
+    }
+
+    /// Drive-table constructor. The current drive starts at A: (or
+    /// the first populated slot if A: is absent) and is logged in.
+    pub fn with_drives(drives: DriveTable<'a, D>, console: &'a mut C, mem_base: u64) -> Self {
+        let mut bdos = Self {
+            drives,
             console,
             mem_base,
             dma: DEFAULT_DMA,
             current_disk: 0,
             user: 0,
             search_results: Vec::new(),
+            search_drive: 0,
             search_pos: 0,
             search_batch_start: 0,
+        };
+        bdos.current_disk = bdos.default_drive();
+        let current = bdos.current_disk;
+        let _ = bdos.login_drive(current);
+        bdos
+    }
+
+    /// A: if populated, else the first populated slot, else 0.
+    fn default_drive(&self) -> u8 {
+        if self.drive_present(0) {
+            return 0;
         }
+        for i in 0..MAX_DRIVES {
+            if self.drives[i].is_some() {
+                return i as u8;
+            }
+        }
+        0
+    }
+
+    /// Install (or replace) the filesystem in a drive slot. The slot
+    /// starts logged out; it logs in on first select/access (or
+    /// immediately, if it is the current drive). Returns false for a
+    /// drive number outside A:-Z:.
+    pub fn mount_drive(
+        &mut self,
+        drive: u8,
+        fs: CpmFs<'a, D>,
+        kind: DriveKind,
+        label: &'static str,
+    ) -> bool {
+        if (drive as usize) >= MAX_DRIVES {
+            return false;
+        }
+        self.drives[drive as usize] = Some(Drive::new(fs, kind, label));
+        if drive == self.current_disk {
+            let _ = self.login_drive(drive);
+        }
+        true
+    }
+
+    pub fn drive_present(&self, drive: u8) -> bool {
+        (drive as usize) < MAX_DRIVES && self.drives[drive as usize].is_some()
+    }
+
+    /// Bit vector of populated drives (bit 0 = A:, ..., bit 25 = Z:).
+    pub fn present_vector(&self) -> u32 {
+        let mut v = 0u32;
+        for i in 0..MAX_DRIVES {
+            if self.drives[i].is_some() {
+                v |= 1u32 << i;
+            }
+        }
+        v
+    }
+
+    pub fn drive_info(&self, drive: u8) -> Option<DriveInfo> {
+        if (drive as usize) >= MAX_DRIVES {
+            return None;
+        }
+        self.drives[drive as usize].as_ref().map(|d| DriveInfo {
+            kind: d.kind,
+            label: d.label,
+            logged_in: d.logged_in,
+            read_only: d.read_only,
+        })
+    }
+
+    /// Log a drive in (mount it). False if absent or unmountable.
+    fn login_drive(&mut self, drive: u8) -> bool {
+        if (drive as usize) >= MAX_DRIVES {
+            return false;
+        }
+        match self.drives[drive as usize].as_mut() {
+            Some(d) => d.login().is_ok(),
+            None => false,
+        }
+    }
+
+    /// Resolve an FCB drive byte to a 0-based drive number:
+    /// 0 (and '?', the search-all-users marker) = current drive,
+    /// 1 = A:, ..., 26 = Z:. Anything else is invalid.
+    fn resolve_drive(&self, fcb_drive: u8) -> Option<u8> {
+        match fcb_drive {
+            0 | b'?' => Some(self.current_disk),
+            1..=26 => Some(fcb_drive - 1),
+            _ => None,
+        }
+    }
+
+    /// The drive an FCB refers to, logged in and ready. None if the
+    /// drive byte is invalid, the slot is empty, or login fails.
+    fn drive_for_fcb(&mut self, fcb: &Fcb) -> Option<(u8, &mut Drive<'a, D>)> {
+        let drive = self.resolve_drive(fcb.drive)?;
+        if !self.login_drive(drive) {
+            return None;
+        }
+        let slot = self.drives[drive as usize].as_mut()?;
+        Some((drive, slot))
+    }
+
+    fn clear_search(&mut self) {
+        self.search_results.clear();
+        self.search_pos = 0;
+        self.search_batch_start = 0;
     }
 
     // ----- memory helpers -----
@@ -362,18 +583,34 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
 
     // ----- disk system -----
 
+    /// Function 13: reset the disk system. Every drive is logged
+    /// out and its read-only status cleared; the current drive goes
+    /// back to A: (or the first populated slot) and is logged in.
     pub fn reset_disk_system(&mut self) {
-        self.current_disk = 0;
         self.user = 0;
         self.dma = DEFAULT_DMA;
-        self.search_results.clear();
-        self.search_pos = 0;
-        self.search_batch_start = 0;
+        self.clear_search();
+        for slot in self.drives.iter_mut() {
+            if let Some(d) = slot.as_mut() {
+                d.reset();
+            }
+        }
+        self.current_disk = self.default_drive();
+        let current = self.current_disk;
+        let _ = self.login_drive(current);
     }
 
+    /// Function 14: select (and log in) a drive. 0 = A:, ..., 25 = Z:.
+    /// Returns 0 on success, 0xFF if the drive is absent or cannot
+    /// be logged in (the current drive is left unchanged then).
     pub fn select_disk(&mut self, disk: u8) -> u8 {
-        // v1: a single disk; every drive letter maps to it.
-        self.current_disk = disk & 0x0F;
+        if !self.login_drive(disk) {
+            return 0xFF;
+        }
+        if disk != self.current_disk {
+            self.clear_search();
+        }
+        self.current_disk = disk;
         0
     }
 
@@ -381,20 +618,48 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         self.current_disk
     }
 
-    pub fn get_login_vector(&self) -> u16 {
-        0x0001 // only drive A is logged in
+    /// Function 24: the login vector — bit i set means drive i
+    /// (A: = 0) is populated and logged in. 32 bits natively; the
+    /// low 16 bits are the classic CP/M 2.2 A:-P: vector.
+    pub fn get_login_vector(&self) -> u32 {
+        let mut v = 0u32;
+        for i in 0..MAX_DRIVES {
+            if let Some(d) = self.drives[i].as_ref() {
+                if d.logged_in {
+                    v |= 1u32 << i;
+                }
+            }
+        }
+        v
     }
 
-    pub fn get_alloc_vector(&self) -> u16 {
-        0 // no real allocation vector exposed in v1
+    pub fn get_alloc_vector(&self) -> u32 {
+        0 // no allocation-vector address exposed (native ABI)
     }
 
-    pub fn get_readonly_vector(&self) -> u16 {
-        0
+    /// Function 29: the read-only vector — bit i set means drive i
+    /// is write-protected (function 28).
+    pub fn get_readonly_vector(&self) -> u32 {
+        let mut v = 0u32;
+        for i in 0..MAX_DRIVES {
+            if let Some(d) = self.drives[i].as_ref() {
+                if d.read_only {
+                    v |= 1u32 << i;
+                }
+            }
+        }
+        v
     }
 
-    pub fn get_disk_params(&self) -> u16 {
-        0 // no DPB exposed in v1
+    /// Function 28: write-protect the current drive until it is reset.
+    pub fn write_protect_current_disk(&mut self) {
+        if let Some(d) = self.drives[self.current_disk as usize].as_mut() {
+            d.read_only = true;
+        }
+    }
+
+    pub fn get_disk_params(&self) -> u32 {
+        0 // no DPB address exposed (native ABI); see drive_info()
     }
 
     /// Function 32: E == 0xFF means get, otherwise set. Returns the (new)
@@ -412,8 +677,24 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         self.dma = addr;
     }
 
-    pub fn reset_drives(&mut self, _drives: u16) {
-        // v1: nothing to reset (single disk, always mounted).
+    /// Function 37: reset the drives named in the 32-bit mask
+    /// (bit 0 = A:, ..., bit 25 = Z:). A reset drive is logged out
+    /// and its read-only status cleared, so the next select or file
+    /// access re-mounts it and re-reads its directory — the way to
+    /// pick up a changed disk. A search in progress on a reset
+    /// drive is abandoned. The current drive stays selected; it
+    /// simply logs in again on next use.
+    pub fn reset_drives(&mut self, drives: u32) {
+        for i in 0..MAX_DRIVES {
+            if drives & (1u32 << i) != 0 {
+                if let Some(d) = self.drives[i].as_mut() {
+                    d.reset();
+                }
+                if self.search_drive == i as u8 {
+                    self.clear_search();
+                }
+            }
+        }
     }
 
     // ----- file operations (FCB-based) -----
@@ -429,12 +710,18 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         }
     }
 
-    /// Function 15: open file. Returns 0xFF if not found, else 0.
-    /// Honors the extent in the FCB (opens that extent's entry).
+    /// Function 15: open file on the FCB's drive. Returns 0xFF if
+    /// not found (or the drive is absent), else 0. Honors the extent
+    /// in the FCB (opens that extent's entry) and stamps the FCB's
+    /// drive byte with the resolved drive, so later sequential
+    /// operations stay on this drive even if the current drive changes.
     pub fn open_file(&mut self, fcb_addr: u64) -> u8 {
         let mut fcb = self.read_fcb(fcb_addr);
-        let name = fcb.filename();
-        let entries = match self.fs.list_dir() {
+        let (drive, slot) = match self.drive_for_fcb(&fcb) {
+            Some(x) => x,
+            None => return 0xFF,
+        };
+        let entries = match slot.fs.list_dir() {
             Ok(e) => e,
             Err(_) => return 0xFF,
         };
@@ -443,18 +730,22 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         for entry in &entries {
             if fcb.matches(entry) && entry.extent == wanted_extent {
                 self.fill_fcb_from_entry(&mut fcb, entry);
+                fcb.drive = drive + 1;
                 fcb.current_record = 0;
                 self.write_fcb(fcb_addr, &fcb);
                 return 0;
             }
         }
-        let _ = name;
         0xFF
     }
 
-    /// Function 16: close file. v1: the filesystem is kept consistent
-    /// on every write, so close is a no-op that returns success.
-    pub fn close_file(&mut self, _fcb_addr: u64) -> u8 {
+    /// Function 16: close file. The filesystem is kept consistent
+    /// on every write, so close only validates the FCB's drive.
+    pub fn close_file(&mut self, fcb_addr: u64) -> u8 {
+        let fcb = self.read_fcb(fcb_addr);
+        if self.drive_for_fcb(&fcb).is_none() {
+            return 0xFF;
+        }
         0
     }
 
@@ -500,7 +791,11 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
     /// matching directory entries into the DMA buffer.
     pub fn search_first(&mut self, fcb_addr: u64) -> u8 {
         let fcb = self.read_fcb(fcb_addr);
-        let entries = match self.fs.list_dir() {
+        let (drive, slot) = match self.drive_for_fcb(&fcb) {
+            Some(x) => x,
+            None => return 0xFF,
+        };
+        let entries = match slot.fs.list_dir() {
             Ok(e) => e,
             Err(_) => return 0xFF,
         };
@@ -509,12 +804,12 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
             .filter(|e| fcb.matches(e))
             .collect();
         if matches.is_empty() {
-            self.search_results.clear();
-            self.search_pos = 0;
-            self.search_batch_start = 0;
+            self.clear_search();
+            self.search_drive = drive;
             return 0xFF;
         }
         self.search_results = matches;
+        self.search_drive = drive;
         self.search_batch_start = 0;
         self.write_dir_batch(&self.search_results.clone(), 0);
         self.search_pos = 1; // next entry to return
@@ -538,11 +833,19 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         slot
     }
 
-    /// Function 19: delete file (all extents). 0xFF if not found.
+    /// Function 19: delete file (all extents) on the FCB's drive.
+    /// 0xFF if not found, the drive is absent, or it is read-only.
     pub fn delete_file(&mut self, fcb_addr: u64) -> u8 {
         let fcb = self.read_fcb(fcb_addr);
         let name = fcb.filename();
-        match self.fs.delete(&name) {
+        let (_drive, slot) = match self.drive_for_fcb(&fcb) {
+            Some(x) => x,
+            None => return 0xFF,
+        };
+        if slot.read_only {
+            return 0xFF;
+        }
+        match slot.fs.delete(&name) {
             Ok(()) => 0,
             Err(_) => 0xFF,
         }
@@ -563,13 +866,17 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         }
     }
 
-    /// Function 20: read sequential. 0 = ok, 1 = EOF.
+    /// Function 20: read sequential from the FCB's drive. 0 = ok, 1 = EOF.
     pub fn read_seq(&mut self, fcb_addr: u64) -> u8 {
         let mut fcb = self.read_fcb(fcb_addr);
         let name = fcb.filename();
         let offset = Self::seq_offset(&fcb);
         let mut buf = [0u8; 128];
-        match self.fs.read(&name, offset, &mut buf) {
+        let (_drive, slot) = match self.drive_for_fcb(&fcb) {
+            Some(x) => x,
+            None => return 1,
+        };
+        match slot.fs.read(&name, offset, &mut buf) {
             Ok(0) => 1, // EOF
             Ok(_) => {
                 self.write_dma(&buf);
@@ -581,14 +888,21 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         }
     }
 
-    /// Function 21: write sequential. 0 = ok.
+    /// Function 21: write sequential to the FCB's drive. 0 = ok.
     pub fn write_seq(&mut self, fcb_addr: u64) -> u8 {
         let mut fcb = self.read_fcb(fcb_addr);
         let name = fcb.filename();
         let offset = Self::seq_offset(&fcb);
         let mut buf = [0u8; 128];
         self.read_dma(&mut buf);
-        match self.fs.write(&name, offset, &buf) {
+        let (_drive, slot) = match self.drive_for_fcb(&fcb) {
+            Some(x) => x,
+            None => return 0xFF,
+        };
+        if slot.read_only {
+            return 0xFF;
+        }
+        match slot.fs.write(&name, offset, &buf) {
             Ok(()) => {
                 // Update the FCB record count for this extent.
                 let recs = (fcb.current_record as u16 + 1).min(128) as u8;
@@ -603,12 +917,22 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         }
     }
 
-    /// Function 22: make file. 0xFF if it already exists.
+    /// Function 22: make file on the FCB's drive. 0xFF if it
+    /// already exists, the drive is absent, or it is read-only.
+    /// Stamps the FCB's drive byte with the resolved drive.
     pub fn make_file(&mut self, fcb_addr: u64) -> u8 {
         let mut fcb = self.read_fcb(fcb_addr);
         let name = fcb.filename();
-        match self.fs.create(&name) {
+        let (drive, slot) = match self.drive_for_fcb(&fcb) {
+            Some(x) => x,
+            None => return 0xFF,
+        };
+        if slot.read_only {
+            return 0xFF;
+        }
+        match slot.fs.create(&name) {
             Ok(()) => {
+                fcb.drive = drive + 1;
                 fcb.extent = 0;
                 fcb.current_record = 0;
                 fcb.record_count = 0;
@@ -645,19 +969,42 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         new_fcb.name.copy_from_slice(&raw[1..9]);
         new_fcb.ext.copy_from_slice(&raw[9..12]);
         let new = new_fcb.filename();
-        match self.fs.rename(&old, &new) {
+        // Rename stays on one drive: the old FCB's drive. A new-name
+        // drive byte naming a different drive is an error.
+        let drive = match self.resolve_drive(fcb.drive) {
+            Some(d) => d,
+            None => return 0xFF,
+        };
+        if new_fcb.drive != 0 {
+            match self.resolve_drive(new_fcb.drive) {
+                Some(d) if d == drive => {}
+                _ => return 0xFF,
+            }
+        }
+        let (_drive, slot) = match self.drive_for_fcb(&fcb) {
+            Some(x) => x,
+            None => return 0xFF,
+        };
+        if slot.read_only {
+            return 0xFF;
+        }
+        match slot.fs.rename(&old, &new) {
             Ok(()) => 0,
             Err(_) => 0xFF,
         }
     }
 
-    /// Function 33: read random. 0 = ok, 1 = EOF.
+    /// Function 33: read random from the FCB's drive. 0 = ok, 1 = EOF.
     pub fn read_random(&mut self, fcb_addr: u64) -> u8 {
         let fcb = self.read_fcb(fcb_addr);
         let name = fcb.filename();
         let offset = (fcb.random_record as u64) * 128;
         let mut buf = [0u8; 128];
-        match self.fs.read(&name, offset, &mut buf) {
+        let (_drive, slot) = match self.drive_for_fcb(&fcb) {
+            Some(x) => x,
+            None => return 1,
+        };
+        match slot.fs.read(&name, offset, &mut buf) {
             Ok(0) => 1,
             Ok(_) => {
                 self.write_dma(&buf);
@@ -667,27 +1014,40 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         }
     }
 
-    /// Function 34: write random. 0 = ok.
+    /// Function 34: write random to the FCB's drive. 0 = ok.
     pub fn write_random(&mut self, fcb_addr: u64) -> u8 {
         let fcb = self.read_fcb(fcb_addr);
         let name = fcb.filename();
         let offset = (fcb.random_record as u64) * 128;
         let mut buf = [0u8; 128];
         self.read_dma(&mut buf);
-        match self.fs.write(&name, offset, &buf) {
+        let (_drive, slot) = match self.drive_for_fcb(&fcb) {
+            Some(x) => x,
+            None => return 0xFF,
+        };
+        if slot.read_only {
+            return 0xFF;
+        }
+        match slot.fs.write(&name, offset, &buf) {
             Ok(()) => 0,
             Err(_) => 0xFF,
         }
     }
 
-    /// Function 35: compute file size. Sets the FCB's random record
-    /// field to the number of 128-byte records in the file.
+    /// Function 35: compute file size on the FCB's drive. Sets the
+    /// FCB's random record field to the number of 128-byte records
+    /// in the file, and stamps the drive byte with the resolved drive.
     pub fn compute_file_size(&mut self, fcb_addr: u64) -> u8 {
         let mut fcb = self.read_fcb(fcb_addr);
         let name = fcb.filename();
-        match self.fs.file_size(&name) {
+        let (drive, slot) = match self.drive_for_fcb(&fcb) {
+            Some(x) => x,
+            None => return 0xFF,
+        };
+        match slot.fs.file_size(&name) {
             Ok(size) => {
                 let records = ((size + 127) / 128) as u32;
+                fcb.drive = drive + 1;
                 fcb.random_record = records;
                 self.write_fcb(fcb_addr, &fcb);
                 0
@@ -756,7 +1116,10 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
                 BdosResult::ok(0)
             }
             27 => BdosResult::ok_hl(0, self.get_alloc_vector()),
-            28 => BdosResult::ok(0), // write protect: no-op
+            28 => {
+                self.write_protect_current_disk();
+                BdosResult::ok(0)
+            }
             29 => BdosResult::ok_hl(0, self.get_readonly_vector()),
             30 => BdosResult::ok(0), // set file attributes: no-op
             31 => BdosResult::ok_hl(0, self.get_disk_params()),
@@ -766,10 +1129,10 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
             35 => BdosResult::ok(self.compute_file_size(arg)),
             36 => BdosResult::ok(self.set_random_record(arg)),
             37 => {
-                self.reset_drives(arg as u16);
+                self.reset_drives(arg as u32);
                 BdosResult::ok(0)
             }
-            _ => BdosResult::ok(0), // functions 38/40 unimplemented in v1
+            _ => BdosResult::ok(0), // functions 38/40 unimplemented
         }
     }
 }
@@ -1102,14 +1465,178 @@ mod tests {
         let base = mem.as_ptr() as u64;
         let mut bdos = Bdos::new(fs, &mut console, base);
         assert_eq!(bdos.dispatch(25, 0).a, 0); // current disk A
-        bdos.dispatch(14, 1); // select B
-        assert_eq!(bdos.dispatch(25, 0).a, 1);
-        bdos.dispatch(13, 0); // reset disk system -> back to A
+        // Single-disk BDOS: B: is absent, select fails, current stays A.
+        assert_eq!(bdos.dispatch(14, 1).a, 0xFF);
+        assert_eq!(bdos.dispatch(25, 0).a, 0);
+        // Z: is a valid letter but also absent here.
+        assert_eq!(bdos.dispatch(14, 25).a, 0xFF);
+        assert_eq!(bdos.dispatch(25, 0).a, 0);
+        bdos.dispatch(13, 0); // reset disk system -> A logged in
         assert_eq!(bdos.dispatch(25, 0).a, 0);
         assert_eq!(bdos.dispatch(32, 0xFF).a, 0); // get user
         assert_eq!(bdos.dispatch(32, 3).a, 3); // set user 3
         assert_eq!(bdos.dispatch(32, 0xFF).a, 3);
-        assert_eq!(bdos.dispatch(24, 0).hl, 0x0001); // login vector
+        assert_eq!(bdos.dispatch(24, 0).hl, 0x0001); // login vector: A only
+        assert_eq!(bdos.present_vector(), 0x0001);
+    }
+
+    /// Write an FCB for `name` on drive `drive` (0 = A) into mem.
+    fn write_fcb_drive_at(mem: &mut [u8; 65536], addr: usize, drive: u8, name: &str) {
+        write_fcb_at(mem, addr, name);
+        mem[addr] = drive + 1; // FCB drive byte: 1 = A
+    }
+
+    fn write_pattern_drive_at(mem: &mut [u8; 65536], addr: usize, drive: u8, pattern: &str) {
+        write_pattern_at(mem, addr, pattern);
+        mem[addr] = drive + 1;
+    }
+
+    /// Create `name` on `drive` with one record filled with `fill`.
+    fn make_file_on(
+        bdos: &mut Bdos<'_, RamDisk, TestConsole>,
+        mem: &mut [u8; 65536],
+        drive: u8,
+        name: &str,
+        fill: u8,
+    ) {
+        write_fcb_drive_at(mem, 0x100, drive, name);
+        assert_eq!(bdos.dispatch(22, 0x100).a, 0, "make {} on drive {}", name, drive);
+        for j in 0..128 {
+            mem[0x400 + j] = fill;
+        }
+        assert_eq!(bdos.dispatch(21, 0x100).a, 0, "write {} on drive {}", name, drive);
+        assert_eq!(bdos.dispatch(16, 0x100).a, 0);
+    }
+
+    #[test]
+    fn drive_table_routes_files_per_drive() {
+        let mut disk_a = RamDisk::new(DISK_SIZE as usize);
+        let mut disk_b = RamDisk::new(DISK_SIZE as usize);
+        let fs_a = setup(&mut disk_a);
+        let fs_b = setup(&mut disk_b);
+        let mut console = TestConsole::new();
+        let mut mem = [0u8; 65536];
+        let base = mem.as_ptr() as u64;
+        let mut drives = empty_drive_table();
+        drives[0] = Some(Drive::new(fs_a, DriveKind::Ram, "A RAM"));
+        drives[1] = Some(Drive::new(fs_b, DriveKind::Ram, "B RAM"));
+        let mut bdos = Bdos::with_drives(drives, &mut console, base);
+        bdos.set_dma(0x400);
+
+        // A is current and logged in; B is present but not yet logged in.
+        assert_eq!(bdos.get_current_disk(), 0);
+        assert_eq!(bdos.get_login_vector(), 0b01);
+        assert_eq!(bdos.present_vector(), 0b11);
+
+        // Same filename, different contents per drive.
+        make_file_on(&mut bdos, &mut mem, 0, "SAME.TXT", b'A');
+        make_file_on(&mut bdos, &mut mem, 1, "SAME.TXT", b'B');
+        // Writing B via its FCB drive byte logged B in.
+        assert_eq!(bdos.get_login_vector(), 0b11);
+
+        // Read each drive's copy back through its FCB drive byte,
+        // while A stays the current drive.
+        for (drive, fill) in [(0u8, b'A'), (1u8, b'B')] {
+            write_fcb_drive_at(&mut mem, 0x100, drive, "SAME.TXT");
+            assert_eq!(bdos.dispatch(15, 0x100).a, 0);
+            assert_eq!(bdos.dispatch(20, 0x100).a, 0);
+            assert!(mem[0x400..0x480].iter().all(|&b| b == fill), "drive {}", drive);
+        }
+        assert_eq!(bdos.get_current_disk(), 0);
+
+        // Search honors the FCB drive too: B-only file is invisible from A.
+        make_file_on(&mut bdos, &mut mem, 1, "BONLY.TXT", b'X');
+        write_pattern_drive_at(&mut mem, 0x100, 0, "????????.???");
+        assert_eq!(bdos.dispatch(17, 0x100).a, 0);
+        assert_eq!(&mem[0x401..0x409], b"SAME    ");
+        assert_eq!(bdos.dispatch(18, 0).a, 0xFF); // nothing else on A
+        write_pattern_drive_at(&mut mem, 0x100, 1, "BONLY.TXT");
+        assert_eq!(bdos.dispatch(17, 0x100).a, 0);
+        assert_eq!(&mem[0x401..0x409], b"BONLY   ");
+
+        // Select B: works, current changes; Z: (absent) fails cleanly.
+        assert_eq!(bdos.dispatch(14, 1).a, 0);
+        assert_eq!(bdos.dispatch(25, 0).a, 1);
+        assert_eq!(bdos.dispatch(14, 25).a, 0xFF);
+        assert_eq!(bdos.dispatch(25, 0).a, 1);
+        // Out-of-range drive numbers fail too.
+        assert_eq!(bdos.dispatch(14, 26).a, 0xFF);
+    }
+
+    #[test]
+    fn reset_drives_logs_out_and_relogin_works() {
+        let mut disk_a = RamDisk::new(DISK_SIZE as usize);
+        let mut disk_b = RamDisk::new(DISK_SIZE as usize);
+        let fs_a = setup(&mut disk_a);
+        let fs_b = setup(&mut disk_b);
+        let mut console = TestConsole::new();
+        let mut mem = [0u8; 65536];
+        let base = mem.as_ptr() as u64;
+        let mut drives = empty_drive_table();
+        drives[0] = Some(Drive::new(fs_a, DriveKind::Ram, "A RAM"));
+        drives[1] = Some(Drive::new(fs_b, DriveKind::Ram, "B RAM"));
+        let mut bdos = Bdos::with_drives(drives, &mut console, base);
+        bdos.set_dma(0x400);
+        make_file_on(&mut bdos, &mut mem, 1, "BFILE.TXT", b'B');
+        assert_eq!(bdos.get_login_vector(), 0b11);
+
+        // Start a search on B, then reset B: login bit clears and the
+        // in-progress search is abandoned.
+        write_pattern_drive_at(&mut mem, 0x100, 1, "????????.???");
+        assert_eq!(bdos.dispatch(17, 0x100).a, 0);
+        bdos.dispatch(37, 0b10); // reset drive B
+        assert_eq!(bdos.get_login_vector(), 0b01);
+        assert_eq!(bdos.dispatch(18, 0).a, 0xFF);
+
+        // Selecting B logs it in again; the file is still there.
+        assert_eq!(bdos.dispatch(14, 1).a, 0);
+        assert_eq!(bdos.get_login_vector(), 0b11);
+        write_fcb_drive_at(&mut mem, 0x100, 1, "BFILE.TXT");
+        assert_eq!(bdos.dispatch(15, 0x100).a, 0);
+
+        // Resetting the current drive keeps it selected but logged
+        // out; the next file access logs it back in.
+        bdos.dispatch(37, 0b10);
+        assert_eq!(bdos.get_current_disk(), 1);
+        assert_eq!(bdos.get_login_vector(), 0b01);
+        write_fcb_drive_at(&mut mem, 0x100, 1, "BFILE.TXT");
+        assert_eq!(bdos.dispatch(15, 0x100).a, 0);
+        assert_eq!(bdos.get_login_vector(), 0b11);
+
+        // Reset disk system: back to A, only A logged in.
+        bdos.dispatch(13, 0);
+        assert_eq!(bdos.get_current_disk(), 0);
+        assert_eq!(bdos.get_login_vector(), 0b01);
+    }
+
+    #[test]
+    fn write_protect_blocks_writes_until_reset() {
+        let mut disk_a = RamDisk::new(DISK_SIZE as usize);
+        let mut disk_b = RamDisk::new(DISK_SIZE as usize);
+        let fs_a = setup(&mut disk_a);
+        let fs_b = setup(&mut disk_b);
+        let mut console = TestConsole::new();
+        let mut mem = [0u8; 65536];
+        let base = mem.as_ptr() as u64;
+        let mut drives = empty_drive_table();
+        drives[0] = Some(Drive::new(fs_a, DriveKind::Ram, "A RAM"));
+        drives[1] = Some(Drive::new(fs_b, DriveKind::Ram, "B RAM"));
+        let mut bdos = Bdos::with_drives(drives, &mut console, base);
+        bdos.set_dma(0x400);
+
+        assert_eq!(bdos.dispatch(14, 1).a, 0); // select B
+        bdos.dispatch(28, 0); // write-protect current drive (B)
+        assert_eq!(bdos.get_readonly_vector(), 0b10);
+        assert_eq!(bdos.dispatch(29, 0).hl, 0b10);
+        // Writes to B fail; reads/searches still work; A is unaffected.
+        write_fcb_drive_at(&mut mem, 0x100, 1, "NEW.TXT");
+        assert_eq!(bdos.dispatch(22, 0x100).a, 0xFF);
+        make_file_on(&mut bdos, &mut mem, 0, "AFILE.TXT", b'A');
+        // Resetting B clears the protection.
+        bdos.dispatch(37, 0b10);
+        assert_eq!(bdos.get_readonly_vector(), 0);
+        write_fcb_drive_at(&mut mem, 0x100, 1, "NEW.TXT");
+        assert_eq!(bdos.dispatch(22, 0x100).a, 0);
     }
 
     #[test]

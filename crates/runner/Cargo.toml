@@ -1,6 +1,6 @@
 [package]
 name = "runner"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Builds the UEFI boot image for the native CP/M kernel and launches QEMU"
 

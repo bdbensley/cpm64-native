@@ -3,8 +3,8 @@
 //! Boot: the `bootloader` crate (UEFI) loads this kernel in long mode
 //! with paging and a framebuffer set up. `kernel_main` then:
 //! * sets up the frame allocator and heap,
-//! * mounts the ATA disk (two-drive, bare, or install image) or falls
-//!   back to the embedded-image RAM disk,
+//! * fills the BDOS drive table (A: primary ATA disk or embedded
+//!   RAM disk, B: second ATA/partition or RAM disk),
 //! * creates the BDOS (global, behind a spin Mutex) and the dual
 //!   console (framebuffer + serial out, keyboard + serial in),
 //! * runs the CCP command loop.
@@ -74,7 +74,9 @@ pub fn bdos_entry_addr() -> u64 {
 
 /// The BDOS entry for native programs. Called with
 /// (func, arg1, arg2) in (RDI, RSI, RDX); returns the packed result
-/// (A in bits 0-7, HL in bits 8-23) in RAX.
+/// (A in bits 0-7, HL in bits 8-39) in RAX. HL is 32 bits wide so
+/// the A:-Z: login/read-only vectors fit; the low 16 bits keep
+/// their CP/M 2.2 meaning.
 /// Function 0 (warm boot) returns to the kernel via `exit_stub`.
 pub extern "C" fn bdos_entry(func: u64, arg1: u64, _arg2: u64) -> u64 {
     let result = bdos_lock(|bdos| bdos.dispatch(func as u8, arg1));
@@ -114,12 +116,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         .expect("bootloader did not map physical memory");
     let mut frame_allocator = BootFrameAllocator::new(&boot_info.memory_regions);
     unsafe {
-        // 16 MiB heap. The CP/M disk itself is 8 MiB on ATA (not
-        // heap), but the RAM-disk fallback copies the whole embedded
-        // 8 MiB image into a heap Vec, so the heap must be comfortably
-        // larger than that, plus room for the framebuffer console grid
-        // and CCP/BDOS allocations.
-        memory::init_heap(&mut frame_allocator, phys_mem_offset, 16 * 1024 * 1024);
+        // 32 MiB heap. The CP/M disks on ATA are not heap, but each
+        // RAM drive copies an 8 MiB image into a heap Vec and the
+        // drive table can hold two of them (A: + B: on a machine
+        // with no ATA filesystem), so the heap must fit 16 MiB of
+        // RAM disks plus the framebuffer console grid and CCP/BDOS
+        // allocations.
+        memory::init_heap(&mut frame_allocator, phys_mem_offset, 32 * 1024 * 1024);
     }
 
     // ---- Framebuffer console (early, for boot messages) ----
@@ -147,7 +150,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     };
     let _ = &mut fb_console;
     let mut console = DualConsole::new(fb_console);
-    console.write_str("CP/M 64 -- native 64-bit CP/M\r\nBooting...\r\n");
+    console.write_str(&alloc::format!(
+        "CP/M 64 v{} -- native 64-bit CP/M\r\nBooting...\r\n",
+        bdos::OS_VERSION
+    ));
 
     // ---- Page-table mapper (for program loading) ----
     let mut mapper = unsafe {
@@ -155,28 +161,53 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         OffsetPageTable::new(l4, VirtAddr::new(phys_mem_offset))
     };
 
-    // ---- Disk: ATA first (two-drive, bare, or install image),
-    //      embedded RAM disk fallback ----
-    let (boxed_disk, disk_source) = disk::select_disk();
-    console.write_str(disk_source.message());
+    // ---- Drives: fill the BDOS drive table (A: primary ATA disk
+    //      or embedded RAM, B: second ATA/partition or RAM) ----
+    let boot_drives = disk::select_drives();
+    console.write_str(boot_drives[0].source.message());
     console.write_str("\r\n");
-    let disk: &'static mut (dyn Disk + Send) = Box::leak(boxed_disk);
-    let mut fs = CpmFs::new(disk);
-    fs.mount().expect("failed to mount the disk");
+    for (i, bd) in boot_drives.iter().enumerate().skip(1) {
+        console.write_str(&alloc::format!(
+            "Drive {}: {} ({}){}\r\n",
+            (b'A' + i as u8) as char,
+            bd.source.label(),
+            bd.source.kind().label(),
+            if bd.source.kind() == bdos::DriveKind::Ram {
+                ", changes lost on reboot"
+            } else {
+                ""
+            }
+        ));
+    }
+    let mut drives = bdos::empty_drive_table();
+    for (i, bd) in boot_drives.into_iter().enumerate() {
+        let disk: &'static mut (dyn Disk + Send) = Box::leak(bd.disk);
+        let fs = CpmFs::new(disk);
+        drives[i] = Some(bdos::Drive::new(fs, bd.source.kind(), bd.source.label()));
+    }
     let _ = MemoryRegionKind::Usable; // (kept for clarity; regions used above)
 
-    // ---- BDOS (global) ----
+    // ---- BDOS (global). Construction logs A: in. ----
     let console_box: Box<dyn Console + Send> = Box::new(console);
     let console_static: &'static mut (dyn Console + Send) = Box::leak(console_box);
-    let bdos = Bdos::new(fs, console_static, 0);
+    let bdos = Bdos::with_drives(drives, console_static, 0);
     *BDOS.lock() = Some(bdos);
+    bdos_lock(|bdos| {
+        assert!(
+            bdos.get_login_vector() & 1 == 1,
+            "drive A: failed to log in at boot"
+        );
+    });
 
     // ---- Banner (via the BDOS) ----
-    static BANNER: &[u8] = b"\r\nCP/M 64  --  native 64-bit CP/M\r\n(C) 2026 Bensley Computers. Type DIR to list files, HELLO to run the demo.$";
+    let banner = alloc::format!(
+        "\r\nCP/M 64 v{} -- native 64-bit CP/M\r\n(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, HELLO to run the demo.\r\n",
+        bdos::OS_VERSION
+    );
     bdos_lock(|bdos| {
-        bdos.print_string(BANNER.as_ptr() as u64);
-        bdos.console_output(b'\r');
-        bdos.console_output(b'\n');
+        for b in banner.bytes() {
+            bdos.console_output(b);
+        }
     });
 
     // ---- CCP loop (never returns; BYE shuts QEMU down) ----

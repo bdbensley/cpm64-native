@@ -1,5 +1,11 @@
 # CP/M 64 — a native 64-bit CP/M in Rust
 
+Version **0.2.0**. New in this release: a real BDOS drive table —
+drives A: through Z:, with per-drive filesystems, login/reset
+vectors, and working drive switching in the CCP (`B:`, `DIR B:`,
+`DRIVES`). A: is the primary ATA disk; B: is a second ATA
+drive/partition when one is present, otherwise a RAM disk.
+
 A bootable x86-64 operating system that **is** CP/M, rewritten for
 64-bit. No emulation: the CCP (command processor), BDOS (file and
 console API, CP/M 2.2 functions 0–37) and BIOS (hardware drivers) are
@@ -14,12 +20,12 @@ flat binaries that call the BDOS the CP/M way.
                                 | BDOS entry (RBX)  /  `ret` or function 0
                        +--------v---------+
                        |  CCP             |  prompt A>, DIR ERA REN TYPE SAVE
-                       |  (crates/ccp)    |  USER, B:, BYE; runs programs
+                       |  (crates/ccp)    |  USER DRIVES, B:, BYE; runs programs
                        +--------+---------+
                                 | BDOS functions 0-37
                        +--------v---------+
-                       |  BDOS            |  FCB file ops, console I/O, DMA
-                       |  (crates/bdos)   |  works on a `Disk` trait object
+                       |  BDOS            |  FCB file ops, console I/O, DMA,
+                       |  (crates/bdos)   |  26-entry drive table (A:-Z:)
                        +--------+---------+
                        |  cpmfs           |  CP/M filesystem: 32-byte dir
                        |  (crates/cpmfs)  |  entries, extents, 128-byte records
@@ -37,12 +43,12 @@ flat binaries that call the BDOS the CP/M way.
 
 | Crate | Description |
 |---|---|
-| `crates/kernel` | The bootable kernel (`no_std`, `no_main`, `x86_64-unknown-none`). Entry via the `bootloader` crate, panic handler, frame allocator + heap, dual console, ATA/RAM disk selection, global BDOS, BDOS entry, program loader and context switch, CCP loop. |
+| `crates/kernel` | The bootable kernel (`no_std`, `no_main`, `x86_64-unknown-none`). Entry via the `bootloader` crate, panic handler, frame allocator + heap, dual console, drive-table population (ATA probing + RAM disks), global BDOS, BDOS entry, program loader and context switch, CCP loop. |
 | `crates/cpmfs` | CP/M filesystem (`no_std` + `alloc`, host-testable). `Disk` trait, `RamDisk`, `CpmFs` (format/mount/list/create/read/write/delete/rename), 32-byte directory entries, extents, 128-byte records. |
 | `crates/bios` | Hardware drivers (`no_std` + `alloc`). Serial COM1 (`uart_16550`), framebuffer text console (`font8x8`, host-testable `TextGrid`), PS/2 keyboard (set-1 scancodes, shift/caps), ATA PIO LBA28 disk. |
-| `crates/bdos` | CP/M 2.2 BDOS functions 0–37 (`no_std` + `alloc`, host-testable). FCB handling, console I/O, file open/close/search/read/write/make/delete/rename, random access, DMA, user number, disk select. Works on any `Disk` via the `cpmfs` trait. |
-| `crates/ccp` | Console Command Processor (`no_std` + `alloc`, host-testable). Prompt `A>`, built-ins DIR/ERA/REN/TYPE/SAVE/USER, drive switching, BYE, and program running. Generic over a `System` trait the kernel implements on top of the BDOS. |
-| `crates/cpm64-sys` | User library for native programs (`no_std`). `_start` (captures RBX), `bdos()` call wrapper, `print_str`/`print_char`/`read_char`/`read_line`, FCB file helpers, `exit`. |
+| `crates/bdos` | CP/M 2.2 BDOS functions 0–37 (`no_std` + `alloc`, host-testable). FCB handling, console I/O, file open/close/search/read/write/make/delete/rename, random access, DMA, user number, and a 26-entry drive table (A:-Z:) with login/read-only vectors and reset-drive semantics. Works on any `Disk` via the `cpmfs` trait. |
+| `crates/ccp` | Console Command Processor (`no_std` + `alloc`, host-testable). Prompt `A>`, built-ins DIR/ERA/REN/TYPE/SAVE/USER/DRIVES, validated drive switching (`B:`), drive-prefixed file arguments, BYE, and program running. Generic over a `System` trait the kernel implements on top of the BDOS. |
+| `crates/cpm64-sys` | User library for native programs (`no_std`). `_start` (captures RBX), `bdos()` call wrapper, `print_str`/`print_char`/`read_char`/`read_line`, FCB file helpers (including per-drive FCBs), drive select/login-vector/reset helpers, `exit`. |
 | `crates/hello` | Demo native program. Prints `Hello from native CP/M!` via BDOS function 9 and exits via function 0. Built as a flat binary. |
 | `crates/runner` | Host tool. Builds the UEFI disk image from the kernel (bootloader crate) and launches QEMU. |
 | `tools/mkdisk` | Host tool. Builds an 8 MiB CP/M disk image (`disk/cpm.img`) with the seed files (HELLO.TXT, README.TXT, HELLO). |
@@ -92,12 +98,13 @@ display). Type at the `A>` prompt; `BYE` shuts QEMU down cleanly.
 Ctrl-A X quits the QEMU monitor if you get stuck.
 
 ```
-CP/M 64 -- native 64-bit CP/M
+CP/M 64 v0.2.0 -- native 64-bit CP/M
 Booting...
 Disk: ATA CP/M filesystem found (drive A:)
+Drive B: embedded RAM disk (RAM disk), changes lost on reboot
 
-CP/M 64  --  native 64-bit CP/M
-(C) 2026 Bensley Computers. Type DIR to list files, HELLO to run the demo.
+CP/M 64 v0.2.0 -- native 64-bit CP/M
+(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, HELLO to run the demo.
 A>DIR
 HELLO  HELLO.TXT  README.TXT
 A>TYPE HELLO.TXT
@@ -106,6 +113,16 @@ This is a sample text file for TYPE.
 
 A>HELLO
 Hello from native CP/M!
+A>DRIVES
+A: ATA disk (ATA drive 1) [logged in] (current)
+B: RAM disk (embedded RAM disk)
+A>B:
+B>SAVE 1 NOTES.BIN
+B>A:
+A>DIR B:
+HELLO  HELLO.TXT  NOTES.BIN  README.TXT
+A>Z:
+No drive Z:
 A>BYE
 ```
 
@@ -158,19 +175,22 @@ menu (or set it as the first boot device). **Secure Boot must be
 off** — the kernel is not signed. You should see:
 
 ```
-CP/M 64 -- native 64-bit CP/M
+CP/M 64 v0.2.0 -- native 64-bit CP/M
 Booting...
 Disk: no CP/M filesystem on ATA; using embedded RAM disk (changes lost on reboot)
+Drive B: blank RAM disk (RAM disk), changes lost on reboot
 
-CP/M 64  --  native 64-bit CP/M
-(C) 2026 Bensley Computers. Type DIR to list files, HELLO to run the demo.
+CP/M 64 v0.2.0 -- native 64-bit CP/M
+(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, HELLO to run the demo.
 A>
 ```
 
 On a machine with a SATA drive in IDE/legacy mode that also carries
 a CP/M filesystem (e.g. the install image written to the internal
 drive), the disk line instead says the ATA filesystem was found, and
-files you save persist across reboots.
+files you save on A: persist across reboots. B: is then a second
+ATA filesystem if one probed clean, otherwise the embedded RAM
+disk.
 
 ### The fixed offset — why the CP/M disk lives at LBA 262144
 
@@ -225,9 +245,13 @@ partition's last LBA is exactly the last usable LBA.
   Most modern machines run SATA in AHCI mode by default — look for
   an "IDE" / "Legacy" / "Compatibility" mode in the firmware setup.
   Without it, the OS boots on the RAM disk.
-* **Single disk only.** The kernel mounts one disk (the first
-  candidate that has a CP/M filesystem); drive letters A:–P: all
-  map to it.
+* **Drive table A:-Z:, two slots populated.** The BDOS drive table
+  holds 26 drives; this build populates A: (primary ATA disk, or
+  the embedded RAM disk) and B: (a second ATA filesystem when one
+  probes clean, otherwise a RAM disk). C:-Z: are empty slots —
+  selecting one reports `No drive X:` — until more drivers exist
+  (ATA secondary channel, AHCI, USB mass storage would mount into
+  the same table).
 * **No keyboard/mouse beyond PS/2 + serial.** The console is the
   framebuffer + PS/2 keyboard (or serial COM1). USB keyboards work
   only if the firmware emulates PS/2 for them (most do, in the
@@ -246,7 +270,9 @@ cargo +nightly test -p bios   # bios needs nightly (x86_64 crate uses #![feature
 ```
 
 Automated QEMU test (boots the OS, drives it over serial: DIR, TYPE
-HELLO.TXT, HELLO, BYE; asserts the expected output and no panic):
+HELLO.TXT, HELLO, DRIVES, B: switching with a SAVE on B:, DIR B:,
+an absent-drive Z: check, BYE; asserts the expected output and no
+panic):
 
 ```sh
 ./test.sh
@@ -296,9 +322,16 @@ llvm-objcopy -O binary target/x86_64-unknown-none/debug/<your-program> <your-pro
    `<name>.BIN`).
 
 The `cpm64-sys` API: `print_str`, `print_char`, `read_char`,
-`read_line`, `set_dma`, `get_version`, `get_current_disk`, and the
-`Fcb` type (`open`/`close`/`make`/`delete`/`read_seq`/`write_seq`/
+`read_line`, `set_dma`, `get_version` (CP/M compatibility level),
+`CPM64_VERSION` (native OS version), `get_current_disk`,
+`select_disk`, `get_login_vector`, `get_readonly_vector`,
+`write_protect_current_disk`, `reset_drives`, `reset_disk_system`,
+and the `Fcb` type (`new` / `new_on_drive` / `set_drive`, plus
+`open`/`close`/`make`/`delete`/`read_seq`/`write_seq`/
 `read_random`/`write_random`/`set_random_record`), plus `exit`.
+The FCB drive byte is honored by every BDOS file function
+(0 = current drive, 1 = A:, ..., 26 = Z:), and open/make stamp
+the resolved drive back into the FCB.
 
 ## BDOS-entry ABI (for programs)
 
@@ -312,7 +345,8 @@ The kernel jumps to the program entry (`0x400100`) with:
 
 `cpm64-sys` captures RBX in `_start` and uses it for every BDOS call.
 `bdos(func, arg1, arg2)` returns a packed value: low byte = A,
-bits 8–23 = HL (the CP/M 2.2 return registers).
+bits 8–39 = HL (32 bits wide so the A:-Z: login/read-only vectors
+fit; the low 16 bits keep their CP/M 2.2 meaning).
 
 Program memory layout:
 
@@ -352,43 +386,49 @@ kernel's ATA driver reads it as drive 1. `BYE` writes to the
 isa-debug-exit port (0xF4), which makes QEMU exit (code 1 = clean
 shutdown; the runner maps it to success).
 
-## Disk selection at boot
+## Drive table at boot
 
-The kernel probes for a CP/M filesystem in this order, mounts the
-first one it finds as drive A:, and prints which one it chose:
+The BDOS owns a 26-entry drive table (A:-Z:). Each populated slot
+is an independent CP/M filesystem with its own login and read-only
+state; the FCB drive byte (0 = current, 1 = A:, ..., 26 = Z:)
+routes every file operation. BDOS function 24 returns the login
+vector (bit i = drive i logged in; 32 bits natively, low 16 bits
+are the classic A:-P: vector), function 37 resets (logs out) the
+drives named in its mask so the next access re-reads their
+directories, and function 28/29 write-protect the current drive
+and report the read-only vector. In the CCP, `B:` switches drives
+(an absent drive reports `No drive X:` and changes nothing),
+drive prefixes (`DIR B:`, `TYPE B:FILE.TXT`, `SAVE 1 B:F.BIN`,
+`B:HELLO`) act on that drive without switching, and `DRIVES`
+lists the populated slots.
 
-1. **ATA drive 1 (primary slave), sector 0** — the two-drive QEMU
-   setup (`disk/boot.img` + `disk/cpm.img`).
-   `Disk: ATA CP/M filesystem found (drive A:)`
-2. **ATA drive 0 (primary master), sector 0** — a bare CP/M image
-   attached as the only drive.
-   `Disk: ATA CP/M filesystem found on ATA drive 0 (drive A:)`
-3. **ATA drive 0 at LBA 262144** — the single install image
-   (`disk/install.img`): GPT + ESP, then the CP/M filesystem at the
-   fixed install offset. This is the real-hardware case.
-   `Disk: ATA CP/M filesystem found on install image, ATA drive 0 (drive A:)`
-4. **ATA drive 1 at LBA 262144** — same, on the slave.
-   `Disk: ATA CP/M filesystem found on install image, ATA drive 1 (drive A:)`
-5. **Embedded RAM disk** — the full CP/M image compiled into the
-   kernel (`include_bytes!`), mounted from RAM. Works on any UEFI
-   machine, including USB-only boot (the kernel has no USB driver).
-   Volatile: writes are lost on reboot.
-   `Disk: no CP/M filesystem on ATA; using embedded RAM disk (changes lost on reboot)`
+At boot the kernel populates two slots. It probes four ATA
+candidates in order — drive 1 sector 0, drive 0 sector 0, drive 0
+at LBA 262144 (install image), drive 1 at LBA 262144 — and:
 
-A candidate counts only if the drive responds **and** the CP/M magic
-(`CPM64FS\0`) is present at the probed sector — a GPT disk (sector 0
-is the protective MBR) or a too-small drive simply fails the probe
-and the kernel moves on. The RAM-disk fallback is seeded from the
-full embedded image, so it carries the same files as the ATA disk
-(HELLO.TXT, README.TXT, HELLO); if the embedded image ever fails to
-mount, it formats a fresh RAM disk and seeds the three files
-individually instead.
+* **A:** is the first candidate with a valid CP/M filesystem
+  (drive responds **and** the `CPM64FS\0` magic is present — a GPT
+  disk or a too-small drive simply fails the probe). If none
+  probes clean, A: is the embedded RAM disk: the full CP/M image
+  compiled into the kernel (`include_bytes!`), mounted from RAM.
+  Works on any UEFI machine, including USB-only boot (the kernel
+  has no USB driver). Volatile: writes are lost on reboot.
+* **B:** is the next distinct candidate that probed clean (a
+  second ATA drive, or an install-offset filesystem on a disk A:
+  did not come from). Otherwise B: is a RAM disk: a copy of the
+  embedded image when A: is ATA, or a freshly formatted blank RAM
+  disk (seeded with `BDRIVE.TXT`) when A: already is the embedded
+  image.
 
-How to tell which mode is active: read the `Disk:` line on the boot
-screen. ATA = persistent (files survive a reboot); embedded RAM
-disk = volatile (files are lost on reboot).
+The boot screen prints the A: line (`Disk: ...`) and a `Drive B:`
+line, so you can see what each letter is. ATA = persistent (files
+survive a reboot); RAM disk = volatile (files are lost on reboot).
+Slots C:-Z: stay empty in this build — the BIOS ATA driver covers
+only the primary IDE channel, and there is no AHCI or USB
+mass-storage driver yet; either would populate more slots of the
+same table.
 
-## Known limitations (v1)
+## Known limitations (v0.2)
 
 * **Ring 0 only.** Everything (kernel, CCP, programs) runs in ring 0
   with no privilege separation or memory protection — authentic to
@@ -396,12 +436,14 @@ disk = volatile (files are lost on reboot).
 * **Polling keyboard, no IDT/interrupts.** The PS/2 keyboard and
   serial port are polled; there is no interrupt descriptor table. A
   CPU fault with no IDT triple-faults and resets the machine.
-* **Single disk.** Drive letters A:–P: are accepted, but they all map
-  to the one mounted disk (ATA or RAM). `B:` changes the prompt only.
+* **Two populated drives.** The drive table supports A:-Z:, but
+  this build populates only A: and B: (see
+  [Drive table at boot](#drive-table-at-boot)). C:-Z: report
+  `No drive X:` until more storage drivers exist.
 * **No real clock.** There is no timer/RTC driver yet.
-* **RAM disk volatility.** The fallback RAM disk loses all changes on
-  reboot (the ATA disk image persists). On a USB-only machine this is
-  the only disk mode — see [Install on real hardware](#install-on-real-hardware).
+* **RAM disk volatility.** RAM drives (B: by default, A: on a
+  USB-only machine) lose all changes on reboot; ATA drives
+  persist — see [Install on real hardware](#install-on-real-hardware).
 * **Program size limit.** Programs are limited to 64 KiB of code
   (16 pages); larger programs fail to load.
 * **Program frames are leaked.** The bump frame allocator has no
@@ -411,7 +453,12 @@ disk = volatile (files are lost on reboot).
 * **File sizes are record-rounded.** `file_size` is total records ×
   128; `TYPE` strips trailing NUL/Ctrl-Z padding.
 * **BDOS functions 38/40** are unimplemented (return 0); the
-  allocation vector, disk parameter block and read-only vector return 0.
+  allocation-vector and disk-parameter-block address functions
+  (27/31) return 0 in the native ABI (per-drive details are
+  available through the CCP's DRIVES command instead). The
+  login vector (24), read-only vector (29), write-protect (28),
+  and reset-drives (37) functions are fully implemented over the
+  26-drive table.
 * **No FAT support.** The disk is CP/M filesystem only.
 
 ## Roadmap
@@ -428,7 +475,10 @@ disk = volatile (files are lost on reboot).
   ATA disk at the fixed offset) and as a USB stick (embedded RAM
   disk). Real-machine testing (firmware USB boot, SATA IDE/legacy
   mode) still to be done by a human with hardware.
-* Multi-drive support (ATA secondary channel, more than one disk).
+* More populated drives: ATA secondary channel, AHCI, and USB
+  mass storage mounting into the A:-Z: drive table. — **Drive
+  table done in v0.2** (A: + B: populated); the extra storage
+  drivers are still to come.
 
 ## License
 

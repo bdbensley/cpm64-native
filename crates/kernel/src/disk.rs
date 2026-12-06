@@ -1,9 +1,24 @@
 //! Disk layer: an adapter that makes the bios ATA driver look like a
-//! [`cpmfs::Disk`], the boot-time disk selection (ATA first, embedded
-//! RAM disk fallback), and the RAM-disk fallback (seeded from the full
-//! embedded CP/M disk image).
+//! [`cpmfs::Disk`], the boot-time drive-table population, and the
+//! RAM-disk fallbacks (seeded from the full embedded CP/M disk image).
 //!
-//! Disk selection order at boot:
+//! The kernel fills the BDOS drive table (A:-Z:) at boot. This build
+//! populates two slots:
+//!
+//! * **A:** the primary disk — the first ATA candidate (below) that
+//!   carries a CP/M filesystem, else the embedded RAM disk.
+//! * **B:** a second ATA candidate (another drive, or a CP/M
+//!   filesystem at the install offset on a disk A: did not come
+//!   from), else a RAM disk: a copy of the embedded image when A: is
+//!   ATA, or a freshly formatted blank RAM disk when A: already is
+//!   the embedded image.
+//!
+//! Slots C:-Z: stay empty until more hardware drivers exist (the
+//! BIOS ATA driver covers the primary IDE channel only; there is no
+//! AHCI or USB mass-storage driver yet — either would mount into
+//! this same table).
+//!
+//! ATA candidates, probed in order:
 //! 1. ATA drive 1 (primary slave), sector 0 — the two-drive QEMU
 //!    setup (`disk/boot.img` + `disk/cpm.img`).
 //! 2. ATA drive 0 (primary master), sector 0 — a bare CP/M image
@@ -13,13 +28,16 @@
 //!    fixed offset. This is the real-hardware case: one USB stick or
 //!    SATA drive carrying both the boot image and the CP/M disk.
 //! 4. ATA drive 1 at `INSTALL_CPM_LBA` — same, on the slave.
-//! 5. Embedded RAM disk — the CP/M image is compiled into the kernel
-//!    (`include_bytes!`), so any UEFI machine can boot and run even
-//!    with no ATA disk at all (e.g. USB-only boot, where the kernel
-//!    has no USB driver and cannot read the stick at runtime).
-//!    Volatile: writes are lost on reboot.
+//!
+//! The embedded RAM disk is the CP/M image compiled into the kernel
+//! (`include_bytes!`), so any UEFI machine can boot and run even
+//! with no ATA disk at all (e.g. USB-only boot, where the kernel
+//! has no USB driver and cannot read the stick at runtime).
+//! Volatile: writes are lost on reboot.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
+use bdos::DriveKind;
 use bios::AtaDisk;
 use cpmfs::{CpmFs, Disk, DiskError, RamDisk, OffsetDisk, INSTALL_CPM_LBA, DISK_SIZE};
 
@@ -77,6 +95,9 @@ pub enum DiskSource {
     AtaDrive1Install,
     /// Embedded image, used as a RAM disk (volatile).
     RamEmbedded,
+    /// Freshly formatted blank RAM disk (volatile). Used for B:
+    /// when A: already is the embedded image.
+    RamBlank,
 }
 
 impl DiskSource {
@@ -96,6 +117,30 @@ impl DiskSource {
             DiskSource::RamEmbedded => {
                 "Disk: no CP/M filesystem on ATA; using embedded RAM disk (changes lost on reboot)"
             }
+            DiskSource::RamBlank => "Disk: blank RAM disk (changes lost on reboot)",
+        }
+    }
+
+    /// Short label for the drive table / DRIVES listing.
+    pub fn label(&self) -> &'static str {
+        match self {
+            DiskSource::AtaDrive1 => "ATA drive 1",
+            DiskSource::AtaDrive0 => "ATA drive 0",
+            DiskSource::AtaDrive0Install => "install image, ATA drive 0",
+            DiskSource::AtaDrive1Install => "install image, ATA drive 1",
+            DiskSource::RamEmbedded => "embedded RAM disk",
+            DiskSource::RamBlank => "blank RAM disk",
+        }
+    }
+
+    /// Drive-table kind for this source.
+    pub fn kind(&self) -> DriveKind {
+        match self {
+            DiskSource::AtaDrive1 | DiskSource::AtaDrive0 => DriveKind::Ata,
+            DiskSource::AtaDrive0Install | DiskSource::AtaDrive1Install => {
+                DriveKind::Partition
+            }
+            DiskSource::RamEmbedded | DiskSource::RamBlank => DriveKind::Ram,
         }
     }
 }
@@ -137,7 +182,7 @@ pub const CPM_IMG: &[u8] = include_bytes!("../../../disk/cpm.img");
 /// Seed files for the RAM disk fallback-of-last-resort (used only if
 /// the embedded image somehow fails to mount — e.g. a stale build).
 pub const HELLO_TXT: &[u8] = b"Hello from drive A!\r\nThis is a sample text file for TYPE.\r\n";
-pub const README_TXT: &[u8] = b"CP/M 64 -- native 64-bit CP/M\r\n\r\nThis disk was created by mkdisk.\r\nCommands: DIR, TYPE, ERA, REN, SAVE, USER, B:, BYE\r\nPrograms: HELLO\r\n";
+pub const README_TXT: &[u8] = b"CP/M 64 -- native 64-bit CP/M\r\n\r\nThis disk was created by mkdisk.\r\nCommands: DIR, TYPE, ERA, REN, SAVE, USER, DRIVES, B:, BYE\r\nPrograms: HELLO\r\n";
 
 /// The HELLO program flat binary, embedded in the kernel so the
 /// fallback RAM disk can carry it. Built by build.sh before the kernel.
@@ -170,26 +215,76 @@ pub fn make_ram_disk() -> RamDisk {
     ram
 }
 
-/// Probe for a disk in priority order (see the module docs) and
-/// return it with where it came from. Always succeeds: the last
-/// resort is the embedded RAM disk.
-pub fn select_disk() -> (Box<dyn Disk + Send>, DiskSource) {
-    // 1. ATA drive 1 (primary slave), sector 0 — two-drive QEMU setup.
-    if let Some(disk) = try_ata(1, 0) {
-        return (disk, DiskSource::AtaDrive1);
+/// Create a blank RAM disk: freshly formatted, with one seed file
+/// explaining itself. Used for B: when A: is the embedded image.
+pub fn make_blank_ram_disk() -> RamDisk {
+    let mut ram = RamDisk::new(DISK_SIZE as usize);
+    {
+        let mut fs = CpmFs::new(&mut ram);
+        fs.format().expect("blank RAM disk format failed");
+        fs.mount().expect("blank RAM disk mount failed");
+        fs.write(
+            "BDRIVE.TXT",
+            0,
+            b"Drive B: is a RAM disk.\r\nFiles saved here are lost on reboot.\r\n",
+        )
+        .expect("seed BDRIVE.TXT failed");
     }
-    // 2. ATA drive 0 (primary master), sector 0 — bare CP/M image.
-    if let Some(disk) = try_ata(0, 0) {
-        return (disk, DiskSource::AtaDrive0);
+    ram
+}
+
+/// One drive to install in the BDOS drive table.
+pub struct BootDrive {
+    pub disk: Box<dyn Disk + Send>,
+    pub source: DiskSource,
+}
+
+/// Probe the ATA candidates and build the boot drive list: index 0
+/// is A:, index 1 is B:. Always returns two drives (see the module
+/// docs for the A:/B: assignment rules).
+pub fn select_drives() -> Vec<BootDrive> {
+    // Probe every candidate; keep the successes in priority order.
+    let candidates: [(u8, u64, DiskSource); 4] = [
+        (1, 0, DiskSource::AtaDrive1),
+        (0, 0, DiskSource::AtaDrive0),
+        (0, INSTALL_CPM_LBA, DiskSource::AtaDrive0Install),
+        (1, INSTALL_CPM_LBA, DiskSource::AtaDrive1Install),
+    ];
+    let mut found: Vec<(u8, u64, BootDrive)> = Vec::new();
+    for (drive, base_lba, source) in candidates {
+        if let Some(disk) = try_ata(drive, base_lba) {
+            found.push((drive, base_lba, BootDrive { disk, source }));
+        }
     }
-    // 3. ATA drive 0 at the install offset — single install image.
-    if let Some(disk) = try_ata(0, INSTALL_CPM_LBA) {
-        return (disk, DiskSource::AtaDrive0Install);
+
+    if found.is_empty() {
+        // No ATA filesystem anywhere: A: = embedded image, B: = blank RAM.
+        return alloc::vec![
+            BootDrive {
+                disk: Box::new(make_ram_disk()),
+                source: DiskSource::RamEmbedded,
+            },
+            BootDrive {
+                disk: Box::new(make_blank_ram_disk()),
+                source: DiskSource::RamBlank,
+            },
+        ];
     }
-    // 4. ATA drive 1 at the install offset.
-    if let Some(disk) = try_ata(1, INSTALL_CPM_LBA) {
-        return (disk, DiskSource::AtaDrive1Install);
-    }
-    // 5. Embedded RAM disk (volatile).
-    (Box::new(make_ram_disk()), DiskSource::RamEmbedded)
+
+    // A: is the first candidate that probed clean.
+    let (a_drive, a_lba, a) = found.remove(0);
+    // B: is the next distinct candidate (another drive, or the
+    // install-offset filesystem on a disk A: did not come from);
+    // otherwise the embedded image as a RAM disk.
+    let b = match found
+        .into_iter()
+        .find(|(drive, base_lba, _)| (*drive, *base_lba) != (a_drive, a_lba))
+    {
+        Some((_, _, boot)) => boot,
+        None => BootDrive {
+            disk: Box::new(make_ram_disk()),
+            source: DiskSource::RamEmbedded,
+        },
+    };
+    alloc::vec![a, b]
 }

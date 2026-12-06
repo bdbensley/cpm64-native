@@ -25,6 +25,10 @@ pub struct KernelSystem<'a> {
     pub frame_allocator: &'a mut BootFrameAllocator,
     pub phys_mem_offset: u64,
     scratch: Vec<u8>,
+    /// True once a program has run: the program region is mapped
+    /// (and left mapped for SAVE). Before that, PROGRAM_BASE is
+    /// unmapped and SAVE must fail cleanly instead of faulting.
+    program_loaded: bool,
 }
 
 impl<'a> KernelSystem<'a> {
@@ -38,6 +42,7 @@ impl<'a> KernelSystem<'a> {
             frame_allocator,
             phys_mem_offset,
             scratch: alloc::vec![0u8; SCRATCH_SIZE],
+            program_loaded: false,
         }
     }
 
@@ -56,10 +61,12 @@ impl<'a> KernelSystem<'a> {
         self.scratch_addr() + 0x100
     }
 
-    /// Write an FCB for `name` into the scratch buffer.
-    fn write_fcb(&mut self, name: &str) -> Result<(), ()> {
+    /// Write an FCB for `name` on `drive` (None = current) into the
+    /// scratch buffer. The FCB drive byte carries the drive through
+    /// the BDOS, so the operation lands on that drive's filesystem.
+    fn write_fcb_on(&mut self, drive: Option<u8>, name: &str) -> Result<(), ()> {
         let mut fcb = Fcb {
-            drive: 0,
+            drive: drive.map(|d| d + 1).unwrap_or(0),
             name: [b' '; 8],
             ext: [b' '; 3],
             extent: 0,
@@ -76,10 +83,11 @@ impl<'a> KernelSystem<'a> {
         Ok(())
     }
 
-    /// Write an FCB pattern (with `?` wildcards) into the scratch buffer.
-    fn write_pattern_fcb(&mut self, pattern: &str) -> Result<(), ()> {
+    /// Write an FCB pattern (with `?` wildcards) for `drive` into
+    /// the scratch buffer.
+    fn write_pattern_fcb_on(&mut self, drive: Option<u8>, pattern: &str) -> Result<(), ()> {
         let mut fcb = Fcb {
-            drive: 0,
+            drive: drive.map(|d| d + 1).unwrap_or(0),
             name: [b' '; 8],
             ext: [b' '; 3],
             extent: 0,
@@ -96,12 +104,12 @@ impl<'a> KernelSystem<'a> {
         Ok(())
     }
 
-    /// Search for files matching `pattern` (already `?`-expanded).
-    /// Returns the filenames (deduplicated across extents).
-    fn search(&mut self, pattern: &str) -> Vec<String> {
+    /// Search for files matching `pattern` (already `?`-expanded)
+    /// on `drive`. Returns the filenames (deduplicated across extents).
+    fn search(&mut self, drive: Option<u8>, pattern: &str) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         let dma = self.dma_addr();
-        if self.write_pattern_fcb(pattern).is_err() {
+        if self.write_pattern_fcb_on(drive, pattern).is_err() {
             return names;
         }
         let fcb_addr = self.fcb_addr();
@@ -139,9 +147,9 @@ impl<'a> KernelSystem<'a> {
         names
     }
 
-    /// Read a whole file by name. None if it cannot be opened.
-    fn read_whole_file(&mut self, name: &str) -> Option<Vec<u8>> {
-        if self.write_fcb(name).is_err() {
+    /// Read a whole file by name on `drive`. None if it cannot be opened.
+    fn read_whole_file_on(&mut self, drive: Option<u8>, name: &str) -> Option<Vec<u8>> {
+        if self.write_fcb_on(drive, name).is_err() {
             return None;
         }
         let fcb_addr = self.fcb_addr();
@@ -224,18 +232,18 @@ impl<'a> System for KernelSystem<'a> {
         n
     }
 
-    fn dir(&mut self, _drive: Option<u8>, pattern: Option<&str>) -> Vec<String> {
+    fn dir(&mut self, drive: Option<u8>, pattern: Option<&str>) -> Vec<String> {
         match pattern {
-            Some(p) => self.search(p),
-            None => self.search("????????.???"),
+            Some(p) => self.search(drive, p),
+            None => self.search(drive, "????????.???"),
         }
     }
 
-    fn delete(&mut self, _drive: Option<u8>, pattern: &str) -> usize {
-        let names = self.search(pattern);
+    fn delete(&mut self, drive: Option<u8>, pattern: &str) -> usize {
+        let names = self.search(drive, pattern);
         let mut count = 0;
         for name in names {
-            if self.write_fcb(&name).is_err() {
+            if self.write_fcb_on(drive, &name).is_err() {
                 continue;
             }
             let fcb_addr = self.fcb_addr();
@@ -247,13 +255,14 @@ impl<'a> System for KernelSystem<'a> {
         count
     }
 
-    fn rename(&mut self, _drive: Option<u8>, old: &str, new: &str) -> Result<(), ()> {
-        if self.write_fcb(old).is_err() {
+    fn rename(&mut self, drive: Option<u8>, old: &str, new: &str) -> Result<(), ()> {
+        if self.write_fcb_on(drive, old).is_err() {
             return Err(());
         }
-        // New name goes in a second FCB-like block at fcb+16.
+        // New name goes in a second FCB-like block at fcb+16, with
+        // the same drive byte (rename stays on one drive).
         let mut new_fcb = Fcb {
-            drive: 0,
+            drive: drive.map(|d| d + 1).unwrap_or(0),
             name: [b' '; 8],
             ext: [b' '; 3],
             extent: 0,
@@ -276,12 +285,12 @@ impl<'a> System for KernelSystem<'a> {
         }
     }
 
-    fn read_file(&mut self, _drive: Option<u8>, name: &str) -> Option<Vec<u8>> {
-        self.read_whole_file(name)
+    fn read_file(&mut self, drive: Option<u8>, name: &str) -> Option<Vec<u8>> {
+        self.read_whole_file_on(drive, name)
     }
 
-    fn write_file(&mut self, _drive: Option<u8>, name: &str, data: &[u8]) -> Result<(), ()> {
-        if self.write_fcb(name).is_err() {
+    fn write_file(&mut self, drive: Option<u8>, name: &str, data: &[u8]) -> Result<(), ()> {
+        if self.write_fcb_on(drive, name).is_err() {
             return Err(());
         }
         let fcb_addr = self.fcb_addr();
@@ -323,10 +332,22 @@ impl<'a> System for KernelSystem<'a> {
         bdos_lock(|bdos| bdos.get_current_disk())
     }
 
-    fn set_disk(&mut self, disk: u8) {
+    fn set_disk(&mut self, disk: u8) -> bool {
+        bdos_lock(|bdos| bdos.select_disk(disk) == 0)
+    }
+
+    fn drive_line(&mut self, drive: u8) -> Option<String> {
         bdos_lock(|bdos| {
-            bdos.select_disk(disk);
-        });
+            bdos.drive_info(drive).map(|info| {
+                alloc::format!(
+                    "{} ({}){}{}",
+                    info.kind.label(),
+                    info.label,
+                    if info.logged_in { " [logged in]" } else { "" },
+                    if info.read_only { " [read-only]" } else { "" }
+                )
+            })
+        })
     }
 
     fn user(&self) -> u8 {
@@ -339,25 +360,40 @@ impl<'a> System for KernelSystem<'a> {
         });
     }
 
-    fn run_program(&mut self, name: &str, args: &str) -> Result<(), ProgramError> {
-        let image = match self.read_whole_file(name) {
+    fn run_program(
+        &mut self,
+        drive: Option<u8>,
+        name: &str,
+        args: &str,
+    ) -> Result<(), ProgramError> {
+        let image = match self.read_whole_file_on(drive, name) {
             Some(data) => data,
             None => return Err(ProgramError::NotFound),
         };
         if image.is_empty() {
             return Err(ProgramError::LoadFailed);
         }
-        program::run_program(
+        let result = program::run_program(
             self.mapper,
             self.frame_allocator,
             self.phys_mem_offset,
             &image,
             args,
             bdos_entry_addr(),
-        )
+        );
+        if result.is_ok() {
+            // The program region stays mapped after exit (for SAVE).
+            self.program_loaded = true;
+        }
+        result
     }
 
-    fn save_memory(&mut self, pages: u8, _drive: Option<u8>, name: &str) -> Result<(), ()> {
+    fn save_memory(&mut self, pages: u8, drive: Option<u8>, name: &str) -> Result<(), ()> {
+        if !self.program_loaded {
+            // Nothing has run yet, so the program region is not
+            // mapped; reading it would fault. Fail cleanly.
+            return Err(());
+        }
         // The program region is left mapped after a program exits, so
         // SAVE can read it. Copy pages*256 bytes from PROGRAM_BASE.
         let n = pages as usize * 256;
@@ -365,7 +401,7 @@ impl<'a> System for KernelSystem<'a> {
         unsafe {
             core::ptr::copy_nonoverlapping(PROGRAM_BASE as *const u8, data.as_mut_ptr(), n);
         }
-        self.write_file(_drive, name, &data)
+        self.write_file(drive, name, &data)
     }
 
     fn exit(&mut self) {

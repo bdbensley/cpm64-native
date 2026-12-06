@@ -29,6 +29,14 @@
 
 use core::arch::asm;
 
+/// The CP/M64-native OS version this library targets (e.g. "0.2.0").
+/// BDOS function 12 reports the CP/M compatibility level (0x0022);
+/// this constant is the native OS release version.
+pub const CPM64_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Number of drives in the BDOS drive table: A: through Z:.
+pub const MAX_DRIVES: u8 = 26;
+
 /// The BDOS entry address, captured from RBX by `_start`.
 static mut BDOS_ENTRY: u64 = 0;
 
@@ -55,7 +63,9 @@ pub extern "C" fn _start() -> ! {
 
 /// Call the BDOS. `func` is the CP/M function number, `arg1`/`arg2`
 /// are the arguments (DE / HL in 8080 terms, here 64-bit). Returns the
-/// packed result: low byte = A, bits 8-23 = HL.
+/// packed result: low byte = A, bits 8-39 = HL (32 bits wide so the
+/// A:-Z: drive vectors fit; the low 16 bits keep their CP/M 2.2
+/// meaning).
 pub fn bdos(func: u64, arg1: u64, arg2: u64) -> u64 {
     let entry = unsafe { BDOS_ENTRY };
     let ret: u64;
@@ -78,9 +88,16 @@ pub fn result_a(result: u64) -> u8 {
     (result & 0xFF) as u8
 }
 
-/// The HL register of a BDOS result (bits 8-23).
+/// The HL register of a BDOS result, low 16 bits (bits 8-23).
 pub fn result_hl(result: u64) -> u16 {
     ((result >> 8) & 0xFFFF) as u16
+}
+
+/// The full 32-bit HL of a BDOS result (bits 8-39). The drive
+/// vectors (functions 24 and 29) use all 32 bits: bit 0 = A:,
+/// ..., bit 25 = Z:.
+pub fn result_hl32(result: u64) -> u32 {
+    ((result >> 8) & 0xFFFF_FFFF) as u32
 }
 
 /// Exit the program (BDOS function 0). Returns to the CCP.
@@ -124,7 +141,9 @@ pub fn read_line(buf: &mut [u8]) -> usize {
     n
 }
 
-/// Get the CP/M version (BDOS function 12). Returns HL (0x0022).
+/// Get the CP/M compatibility version (BDOS function 12). Returns
+/// HL (0x0022 = CP/M 2.2). For the native OS release version, see
+/// [`CPM64_VERSION`].
 pub fn get_version() -> u16 {
     result_hl(bdos(12, 0, 0))
 }
@@ -134,9 +153,47 @@ pub fn set_dma(addr: u64) {
     bdos(26, addr, 0);
 }
 
-/// Get the current disk (BDOS function 25). 0 = A.
+/// Get the current disk (BDOS function 25). 0 = A, ..., 25 = Z.
 pub fn get_current_disk() -> u8 {
     result_a(bdos(25, 0, 0))
+}
+
+/// Select a disk (BDOS function 14): 0 = A, ..., 25 = Z. Logs the
+/// drive in. Returns false if the drive is not installed or cannot
+/// be logged in (the current disk is unchanged then).
+pub fn select_disk(disk: u8) -> bool {
+    result_a(bdos(14, disk as u64, 0)) == 0
+}
+
+/// Reset the disk system (BDOS function 13): log every drive out,
+/// clear read-only status, and reselect A: (logged in).
+pub fn reset_disk_system() {
+    bdos(13, 0, 0);
+}
+
+/// The login vector (BDOS function 24): bit i set means drive i
+/// (A: = 0) is installed and logged in.
+pub fn get_login_vector() -> u32 {
+    result_hl32(bdos(24, 0, 0))
+}
+
+/// The read-only vector (BDOS function 29): bit i set means drive
+/// i is write-protected.
+pub fn get_readonly_vector() -> u32 {
+    result_hl32(bdos(29, 0, 0))
+}
+
+/// Write-protect the current disk (BDOS function 28) until it is reset.
+pub fn write_protect_current_disk() {
+    bdos(28, 0, 0);
+}
+
+/// Reset drives (BDOS function 37): log out the drives named in
+/// `mask` (bit 0 = A:, ..., bit 25 = Z:) and clear their read-only
+/// status, so the next access re-mounts them and re-reads their
+/// directories.
+pub fn reset_drives(mask: u32) {
+    bdos(37, mask as u64, 0);
 }
 
 /// A 36-byte CP/M File Control Block.
@@ -147,9 +204,23 @@ pub struct Fcb {
 }
 
 impl Fcb {
-    /// Build an FCB for `name` (e.g. "HELLO.TXT" or "HELLO").
-    /// Returns None if the name is invalid.
+    /// Build an FCB for `name` (e.g. "HELLO.TXT" or "HELLO") on the
+    /// current disk. Returns None if the name is invalid.
     pub fn new(name: &str) -> Option<Fcb> {
+        Self::build(0, name)
+    }
+
+    /// Build an FCB for `name` on `drive` (0 = A, ..., 25 = Z).
+    /// Returns None if the name is invalid or the drive is outside
+    /// A:-Z:. All file operations on this FCB go to that drive.
+    pub fn new_on_drive(drive: u8, name: &str) -> Option<Fcb> {
+        if drive >= MAX_DRIVES {
+            return None;
+        }
+        Self::build(drive + 1, name)
+    }
+
+    fn build(drive_byte: u8, name: &str) -> Option<Fcb> {
         let (name_part, ext_part) = match name.split_once('.') {
             Some((n, e)) => (n, e),
             None => (name, ""),
@@ -158,7 +229,9 @@ impl Fcb {
             return None;
         }
         let mut bytes = [0u8; 36];
-        // Drive 0 = current disk; name/ext space-padded, uppercased.
+        // Drive byte: 0 = current disk, 1 = A, ..., 26 = Z.
+        // Name/ext are space-padded and uppercased.
+        bytes[0] = drive_byte;
         for i in 0..8 {
             bytes[1 + i] = b' ';
         }
@@ -172,6 +245,35 @@ impl Fcb {
             bytes[9 + i] = b.to_ascii_uppercase();
         }
         Some(Fcb { bytes })
+    }
+
+    /// Point this FCB at `drive` (0 = A, ..., 25 = Z), or at the
+    /// current disk with None. Returns false (and changes nothing)
+    /// for a drive outside A:-Z:.
+    pub fn set_drive(&mut self, drive: Option<u8>) -> bool {
+        match drive {
+            None => {
+                self.bytes[0] = 0;
+                true
+            }
+            Some(d) if d < MAX_DRIVES => {
+                self.bytes[0] = d + 1;
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// The drive this FCB names: Some(0 = A, ..., 25 = Z), or None
+    /// for "current disk" (drive byte 0). Note the BDOS stamps the
+    /// resolved drive into the FCB on open/make, so after those
+    /// calls this returns the drive the file actually lives on.
+    pub fn drive(&self) -> Option<u8> {
+        match self.bytes[0] {
+            0 => None,
+            d @ 1..=26 => Some(d - 1),
+            _ => None,
+        }
     }
 
     fn addr(&self) -> u64 {

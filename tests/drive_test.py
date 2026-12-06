@@ -18,9 +18,12 @@ Modes (--mode):
 In single-drive and usb modes the image is copied to a scratch file
 first, so the pristine disk/install.img is never mutated.
 
-Each session sends DIR, TYPE HELLO.TXT, HELLO, BYE (single-drive adds
-SAVE 1 TEST.BIN + DIR) and asserts the expected strings appear and
-the kernel did not panic. Exits 0 on success, 1 on failure.
+Each session drives the CCP over serial and asserts the expected
+strings appear and the kernel did not panic. Sessions cover DIR,
+TYPE HELLO.TXT, HELLO, the DRIVES listing, B: drive switching
+(with a SAVE on B: read back via DIR B: from A:), an absent-drive
+Z: check, and BYE; single-drive also proves A: persistence across
+a reboot. Exits 0 on success, 1 on failure.
 """
 
 import argparse
@@ -40,7 +43,7 @@ OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
 
 BASE_EXPECTED = [
-    ("banner", "CP/M 64"),
+    ("banner", "CP/M 64 v0.2.0"),
     ("prompt", "A>"),
     ("dir hello.txt", "HELLO.TXT"),
     ("dir readme.txt", "README.TXT"),
@@ -165,13 +168,14 @@ def run_session(label, qemu_args, commands, expected, prompt_timeout=60):
             print(f"[{label}] FAIL: forbidden string present: {bad!r}")
             failures.append(f"forbidden: {bad}")
 
-    # One A> prompt per command that returns to the CCP (BYE exits).
-    prompts = len(re.findall(r"A>", out))
+    # One prompt per command that returns to the CCP (BYE exits).
+    # Prompts carry the current drive letter (A>, B>, ...).
+    prompts = len(re.findall(r"[A-Z]>", out))
     if prompts >= len(commands):
-        print(f"[{label}] OK: saw {prompts} A> prompts (CCP returned after each command)")
+        print(f"[{label}] OK: saw {prompts} prompts (CCP returned after each command)")
     else:
-        print(f"[{label}] FAIL: only {prompts} A> prompts (expected >= {len(commands)})")
-        failures.append("too few A> prompts")
+        print(f"[{label}] FAIL: only {prompts} prompts (expected >= {len(commands)})")
+        failures.append("too few prompts")
 
     return out, failures
 
@@ -202,8 +206,18 @@ def main():
         ]
         _, f = run_session(
             "two-drive", qemu_args,
-            ["DIR", "TYPE HELLO.TXT", "HELLO", "BYE"],
-            BASE_EXPECTED + [("disk source", disk_msg)],
+            ["DIR", "SAVE 1 EARLY.BIN", "TYPE HELLO.TXT", "HELLO", "DRIVES", "B:", "DIR",
+             "SAVE 1 BTEST.BIN", "DIR", "A:", "DIR B:", "Z:", "BYE"],
+            BASE_EXPECTED + [
+                ("disk source", disk_msg),
+                ("early save fails cleanly", "Save failed"),
+                ("drive B boot line", "Drive B: embedded RAM disk"),
+                ("drives A line", "A: ATA disk (ATA drive 1) [logged in] (current)"),
+                ("drives B line", "B: RAM disk (embedded RAM disk)"),
+                ("B prompt", "B>"),
+                ("saved on B", "BTEST.BIN"),
+                ("absent drive Z", "No drive Z:"),
+            ],
         )
         failures += f
 
@@ -218,11 +232,14 @@ def main():
         ]
         expected = BASE_EXPECTED + [
             ("disk source", disk_msg),
+            ("drive B boot line", "Drive B: embedded RAM disk"),
             ("saved file listed", "TEST.BIN"),
+            ("saved on B listed", "BTEST.BIN"),
         ]
         _, f = run_session(
             "single-drive", qemu_args,
-            ["DIR", "TYPE HELLO.TXT", "HELLO", "SAVE 1 TEST.BIN", "DIR", "BYE"],
+            ["DIR", "TYPE HELLO.TXT", "HELLO", "SAVE 1 TEST.BIN", "DIR",
+             "B:", "SAVE 1 BTEST.BIN", "A:", "DIR B:", "BYE"],
             expected,
         )
         failures += f
@@ -248,8 +265,13 @@ def main():
         ]
         _, f = run_session(
             "usb", qemu_args,
-            ["DIR", "TYPE HELLO.TXT", "HELLO", "BYE"],
-            BASE_EXPECTED + [("disk source", disk_msg)],
+            ["DIR", "TYPE HELLO.TXT", "HELLO", "B:", "TYPE BDRIVE.TXT", "A:", "BYE"],
+            BASE_EXPECTED + [
+                ("disk source", disk_msg),
+                ("drive B boot line", "Drive B: blank RAM disk"),
+                ("B prompt", "B>"),
+                ("B drive seed file", "Drive B: is a RAM disk."),
+            ],
             prompt_timeout=90,
         )
         failures += f

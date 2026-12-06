@@ -4,9 +4,14 @@
 //! trait (implemented by the kernel on top of the BDOS), so it can be
 //! host-tested with a fake system.
 //!
-//! Built-ins: DIR, ERA, REN, TYPE, SAVE, USER, drive switching (`B:`),
-//! and BYE (v1 extension: clean shutdown). Anything else is run as a
-//! native program: the name as given, then `<name>.BIN`.
+//! Built-ins: DIR, ERA, REN, TYPE, SAVE, USER, DRIVES, drive
+//! switching (`B:`), and BYE (v1 extension: clean shutdown).
+//! Anything else is run as a native program: the name as given,
+//! then `<name>.BIN`. Drive letters run A:-Z:; switching to a
+//! drive that is not installed reports `No drive X:` and leaves
+//! the current drive unchanged. Drive prefixes on file arguments
+//! (`DIR B:`, `TYPE B:FILE.TXT`, `B:HELLO`) act on that drive
+//! without changing the current one.
 //!
 //! Programs are stored without an extension (e.g. `HELLO`) or as
 //! `.BIN` (e.g. `HELLO.BIN`). Unknown commands print `?<cmd>` like
@@ -53,11 +58,18 @@ pub trait System {
     /// Write (create/replace) a whole file.
     fn write_file(&mut self, drive: Option<u8>, name: &str, data: &[u8]) -> Result<(), ()>;
     fn current_disk(&self) -> u8;
-    fn set_disk(&mut self, disk: u8);
+    /// Select a drive (0 = A, ..., 25 = Z). Returns false if the
+    /// drive is not installed or cannot be logged in; the current
+    /// drive is unchanged then.
+    fn set_disk(&mut self, disk: u8) -> bool;
+    /// One-line description of a drive slot for the DRIVES command
+    /// (backing store + login state), or None if the slot is empty.
+    fn drive_line(&mut self, drive: u8) -> Option<String>;
     fn user(&self) -> u8;
     fn set_user(&mut self, user: u8);
-    /// Load and run a native program; `args` is the command tail.
-    fn run_program(&mut self, name: &str, args: &str) -> Result<(), ProgramError>;
+    /// Load and run a native program from `drive` (None = current);
+    /// `args` is the command tail.
+    fn run_program(&mut self, drive: Option<u8>, name: &str, args: &str) -> Result<(), ProgramError>;
     /// SAVE: write `pages` * 256 bytes starting at the program load
     /// address into `name` on `drive`.
     fn save_memory(&mut self, pages: u8, drive: Option<u8>, name: &str) -> Result<(), ()>;
@@ -158,7 +170,10 @@ impl<S: System> Ccp<S> {
         // Drive switch: "B:" (a bare drive letter + colon, nothing else).
         if cmd.len() == 2 && cmd.ends_with(':') && cmd.as_bytes()[0].is_ascii_alphabetic() {
             let disk = cmd.as_bytes()[0] - b'A';
-            self.sys.set_disk(disk);
+            if !self.sys.set_disk(disk) {
+                self.sys
+                    .print_str(&alloc::format!("No drive {}:\r\n", (b'A' + disk) as char));
+            }
             return CcpAction::Continue;
         }
 
@@ -199,11 +214,19 @@ impl<S: System> Ccp<S> {
                 }
             }
             "REN" => {
-                // REN [d:]new=old
+                // REN [d:]new=[d:]old (both names on the same drive)
                 match tail.split_once('=') {
                     Some((new, old)) => {
-                        let (drive, new) = split_drive(new.trim());
-                        let (_, old) = split_drive(old.trim());
+                        let (new_drive, new) = split_drive(new.trim());
+                        let (old_drive, old) = split_drive(old.trim());
+                        let drive = match (new_drive, old_drive) {
+                            (Some(a), Some(b)) if a != b => {
+                                self.sys.print_str("Rename must stay on one drive\r\n");
+                                return CcpAction::Continue;
+                            }
+                            (Some(a), _) => Some(a),
+                            (_, b) => b,
+                        };
                         match self.sys.rename(drive, old, new) {
                             Ok(()) => {}
                             Err(()) => self.sys.print_str("File not found\r\n"),
@@ -249,6 +272,26 @@ impl<S: System> Ccp<S> {
                     Err(_) => self.sys.print_str("Usage: SAVE <pages> file\r\n"),
                 }
             }
+            "DRIVES" => {
+                // List the populated drive-table slots, A: through Z:.
+                let current = self.sys.current_disk();
+                let mut any = false;
+                for drive in 0..26u8 {
+                    if let Some(line) = self.sys.drive_line(drive) {
+                        any = true;
+                        let marker = if drive == current { " (current)" } else { "" };
+                        self.sys.print_str(&alloc::format!(
+                            "{}: {}{}\r\n",
+                            (b'A' + drive) as char,
+                            line,
+                            marker
+                        ));
+                    }
+                }
+                if !any {
+                    self.sys.print_str("No drives installed\r\n");
+                }
+            }
             "USER" => match tail.parse::<u8>() {
                 Ok(n) if n <= 15 => self.sys.set_user(n),
                 _ => self.sys.print_str("Usage: USER n (0-15)\r\n"),
@@ -258,15 +301,16 @@ impl<S: System> Ccp<S> {
             }
             _ => {
                 // Try to run it as a program: the name as given, then
-                // <name>.BIN. The tail is the program's arguments.
+                // <name>.BIN. A drive prefix (B:HELLO) loads the
+                // program from that drive; the current drive stays.
+                // The tail is the program's arguments.
                 let (drive, name) = split_drive(cmd_word);
-                let _ = drive; // programs run from the current drive in v1
                 let args = tail;
-                let result = self.sys.run_program(name, args);
+                let result = self.sys.run_program(drive, name, args);
                 let result = match result {
                     Err(ProgramError::NotFound) => {
                         let bin = alloc::format!("{}.BIN", name);
-                        self.sys.run_program(&bin, args)
+                        self.sys.run_program(drive, &bin, args)
                     }
                     other => other,
                 };
@@ -288,7 +332,9 @@ mod tests {
     pub struct FakeSystem {
         pub output: Vec<u8>,
         pub input_lines: Vec<String>,
-        pub files: BTreeMap<String, Vec<u8>>,
+        /// Per-drive file maps (26 slots); `present` marks installed drives.
+        pub drives: Vec<BTreeMap<String, Vec<u8>>>,
+        pub present: [bool; 26],
         pub disk: u8,
         pub user: u8,
         pub ran: Vec<(String, String)>,
@@ -299,10 +345,14 @@ mod tests {
 
     impl FakeSystem {
         pub fn new() -> Self {
+            let mut present = [false; 26];
+            present[0] = true; // A:
+            present[1] = true; // B:
             Self {
                 output: Vec::new(),
                 input_lines: Vec::new(),
-                files: BTreeMap::new(),
+                drives: (0..26).map(|_| BTreeMap::new()).collect(),
+                present,
                 disk: 0,
                 user: 0,
                 ran: Vec::new(),
@@ -313,13 +363,25 @@ mod tests {
         pub fn out_str(&self) -> String {
             String::from_utf8_lossy(&self.output).into_owned()
         }
-        fn match_pattern(&self, pattern: &str) -> Vec<String> {
+        pub fn put(&mut self, drive: u8, name: &str, data: Vec<u8>) {
+            self.drives[drive as usize].insert(name.to_string(), data);
+        }
+        pub fn has(&self, drive: u8, name: &str) -> bool {
+            self.drives[drive as usize].contains_key(name)
+        }
+        pub fn get(&self, drive: u8, name: &str) -> Option<&Vec<u8>> {
+            self.drives[drive as usize].get(name)
+        }
+        fn resolve(&self, drive: Option<u8>) -> u8 {
+            drive.unwrap_or(self.disk)
+        }
+        fn match_pattern(&self, drive: u8, pattern: &str) -> Vec<String> {
             let (pname, pext) = match pattern.split_once('.') {
                 Some((n, e)) => (n, e),
                 None => (pattern, ""),
             };
             let mut out = Vec::new();
-            for name in self.files.keys() {
+            for name in self.drives[drive as usize].keys() {
                 let (fname, fext) = match name.split_once('.') {
                     Some((n, e)) => (n, e),
                     None => (name.as_str(), ""),
@@ -362,57 +424,79 @@ mod tests {
             buf[..n].copy_from_slice(&line.as_bytes()[..n]);
             n
         }
-        fn dir(&mut self, _drive: Option<u8>, pattern: Option<&str>) -> Vec<String> {
+        fn dir(&mut self, drive: Option<u8>, pattern: Option<&str>) -> Vec<String> {
+            let drive = self.resolve(drive);
+            if !self.present[drive as usize] {
+                return Vec::new();
+            }
             match pattern {
-                Some(p) => self.match_pattern(p),
+                Some(p) => self.match_pattern(drive, p),
                 None => {
-                    let mut names: Vec<String> = self.files.keys().cloned().collect();
+                    let mut names: Vec<String> =
+                        self.drives[drive as usize].keys().cloned().collect();
                     names.sort();
                     names
                 }
             }
         }
-        fn delete(&mut self, _drive: Option<u8>, pattern: &str) -> usize {
-            let names = self.match_pattern(pattern);
+        fn delete(&mut self, drive: Option<u8>, pattern: &str) -> usize {
+            let drive = self.resolve(drive);
+            let names = self.match_pattern(drive, pattern);
             let n = names.len();
             for name in names {
-                self.files.remove(&name);
+                self.drives[drive as usize].remove(&name);
             }
             n
         }
-        fn rename(&mut self, _drive: Option<u8>, old: &str, new: &str) -> Result<(), ()> {
+        fn rename(&mut self, drive: Option<u8>, old: &str, new: &str) -> Result<(), ()> {
+            let drive = self.resolve(drive);
             let old_up = old.to_ascii_uppercase();
-            let key = self
-                .files
+            let key = self.drives[drive as usize]
                 .keys()
                 .find(|k| k.to_ascii_uppercase() == old_up)
                 .cloned();
             match key {
                 Some(k) => {
-                    let data = self.files.remove(&k).unwrap();
-                    self.files.insert(new.to_ascii_uppercase(), data);
+                    let data = self.drives[drive as usize].remove(&k).unwrap();
+                    self.drives[drive as usize].insert(new.to_ascii_uppercase(), data);
                     Ok(())
                 }
                 None => Err(()),
             }
         }
-        fn read_file(&mut self, _drive: Option<u8>, name: &str) -> Option<Vec<u8>> {
+        fn read_file(&mut self, drive: Option<u8>, name: &str) -> Option<Vec<u8>> {
+            let drive = self.resolve(drive);
             let up = name.to_ascii_uppercase();
-            self.files
+            self.drives[drive as usize]
                 .iter()
                 .find(|(k, _)| k.to_ascii_uppercase() == up)
                 .map(|(_, v)| v.clone())
         }
-        fn write_file(&mut self, _drive: Option<u8>, name: &str, data: &[u8]) -> Result<(), ()> {
-            self.files
-                .insert(name.to_ascii_uppercase(), data.to_vec());
+        fn write_file(&mut self, drive: Option<u8>, name: &str, data: &[u8]) -> Result<(), ()> {
+            let drive = self.resolve(drive);
+            if !self.present[drive as usize] {
+                return Err(());
+            }
+            self.drives[drive as usize].insert(name.to_ascii_uppercase(), data.to_vec());
             Ok(())
         }
         fn current_disk(&self) -> u8 {
             self.disk
         }
-        fn set_disk(&mut self, disk: u8) {
-            self.disk = disk;
+        fn set_disk(&mut self, disk: u8) -> bool {
+            if (disk as usize) < 26 && self.present[disk as usize] {
+                self.disk = disk;
+                true
+            } else {
+                false
+            }
+        }
+        fn drive_line(&mut self, drive: u8) -> Option<String> {
+            if self.present[drive as usize] {
+                Some(alloc::format!("fake drive {}", (b'A' + drive) as char))
+            } else {
+                None
+            }
         }
         fn user(&self) -> u8 {
             self.user
@@ -420,19 +504,26 @@ mod tests {
         fn set_user(&mut self, user: u8) {
             self.user = user;
         }
-        fn run_program(&mut self, name: &str, args: &str) -> Result<(), ProgramError> {
+        fn run_program(
+            &mut self,
+            drive: Option<u8>,
+            name: &str,
+            args: &str,
+        ) -> Result<(), ProgramError> {
+            let drive = self.resolve(drive);
             let up = name.to_ascii_uppercase();
-            if self.files.contains_key(&up) {
+            if self.drives[drive as usize].contains_key(&up) {
                 self.ran.push((up, args.to_string()));
                 Ok(())
             } else {
                 Err(ProgramError::NotFound)
             }
         }
-        fn save_memory(&mut self, pages: u8, _drive: Option<u8>, name: &str) -> Result<(), ()> {
+        fn save_memory(&mut self, pages: u8, drive: Option<u8>, name: &str) -> Result<(), ()> {
+            let drive = self.resolve(drive);
             let n = pages as usize * 256;
             let data = self.program_mem[..n].to_vec();
-            self.files.insert(name.to_ascii_uppercase(), data);
+            self.drives[drive as usize].insert(name.to_ascii_uppercase(), data);
             Ok(())
         }
         fn exit(&mut self) {
@@ -442,9 +533,10 @@ mod tests {
 
     fn ccp() -> Ccp<FakeSystem> {
         let mut sys = FakeSystem::new();
-        sys.files.insert("HELLO.TXT".into(), b"Hello from drive A!\r\n".to_vec());
-        sys.files.insert("README.TXT".into(), b"Read me.\r\n".to_vec());
-        sys.files.insert("HELLO".into(), vec![0x90; 16]);
+        sys.put(0, "HELLO.TXT", b"Hello from drive A!\r\n".to_vec());
+        sys.put(0, "README.TXT", b"Read me.\r\n".to_vec());
+        sys.put(0, "HELLO", vec![0x90; 16]);
+        sys.put(1, "BONLY.TXT", b"Only on drive B.\r\n".to_vec());
         Ccp::new(sys)
     }
 
@@ -486,16 +578,16 @@ mod tests {
     fn era_deletes() {
         let mut c = ccp();
         c.execute("ERA README.TXT");
-        assert!(!c.sys.files.contains_key("README.TXT"));
-        assert!(c.sys.files.contains_key("HELLO.TXT"));
+        assert!(!c.sys.has(0, "README.TXT"));
+        assert!(c.sys.has(0, "HELLO.TXT"));
     }
 
     #[test]
     fn ren_renames() {
         let mut c = ccp();
         c.execute("REN NEW.TXT=HELLO.TXT");
-        assert!(!c.sys.files.contains_key("HELLO.TXT"));
-        assert!(c.sys.files.contains_key("NEW.TXT"));
+        assert!(!c.sys.has(0, "HELLO.TXT"));
+        assert!(c.sys.has(0, "NEW.TXT"));
     }
 
     #[test]
@@ -512,6 +604,69 @@ mod tests {
         assert_eq!(c.sys.disk, 1);
         c.execute("A:");
         assert_eq!(c.sys.disk, 0);
+    }
+
+    #[test]
+    fn drive_switch_to_absent_drive_fails() {
+        let mut c = ccp();
+        c.execute("Z:");
+        assert_eq!(c.sys.disk, 0); // unchanged
+        assert!(c.sys.out_str().contains("No drive Z:"), "out={}", c.sys.out_str());
+    }
+
+    #[test]
+    fn drive_switch_changes_file_view() {
+        let mut c = ccp();
+        c.execute("B:");
+        c.execute("DIR");
+        let out = c.sys.out_str();
+        assert!(out.contains("BONLY.TXT"), "out={}", out);
+        assert!(!out.contains("HELLO.TXT"), "out={}", out);
+    }
+
+    #[test]
+    fn dir_with_drive_prefix_keeps_current() {
+        let mut c = ccp();
+        c.execute("DIR B:");
+        let out = c.sys.out_str();
+        assert!(out.contains("BONLY.TXT"), "out={}", out);
+        assert_eq!(c.sys.disk, 0);
+    }
+
+    #[test]
+    fn type_with_drive_prefix() {
+        let mut c = ccp();
+        c.execute("TYPE B:BONLY.TXT");
+        assert!(c.sys.out_str().contains("Only on drive B."));
+        assert_eq!(c.sys.disk, 0);
+    }
+
+    #[test]
+    fn drives_command_lists_installed_drives() {
+        let mut c = ccp();
+        c.execute("DRIVES");
+        let out = c.sys.out_str();
+        assert!(out.contains("A: fake drive A (current)"), "out={}", out);
+        assert!(out.contains("B: fake drive B"), "out={}", out);
+        assert!(!out.contains("Z:"), "out={}", out);
+    }
+
+    #[test]
+    fn runs_program_from_drive_prefix() {
+        let mut c = ccp();
+        c.sys.put(1, "BPROG", vec![0x90; 8]);
+        c.execute("B:BPROG");
+        assert_eq!(c.sys.ran.len(), 1);
+        assert_eq!(c.sys.ran[0].0, "BPROG");
+        assert_eq!(c.sys.disk, 0); // current drive unchanged
+    }
+
+    #[test]
+    fn save_with_drive_prefix() {
+        let mut c = ccp();
+        c.execute("SAVE 1 B:OUT.BIN");
+        assert!(c.sys.has(1, "OUT.BIN"));
+        assert!(!c.sys.has(0, "OUT.BIN"));
     }
 
     #[test]
@@ -549,8 +704,8 @@ mod tests {
     #[test]
     fn runs_dot_bin_fallback() {
         let mut c = ccp();
-        c.sys.files.remove("HELLO");
-        c.sys.files.insert("PROG.BIN".into(), vec![0x90; 8]);
+        c.sys.drives[0].remove("HELLO");
+        c.sys.put(0, "PROG.BIN", vec![0x90; 8]);
         c.execute("PROG");
         assert_eq!(c.sys.ran.len(), 1);
         assert_eq!(c.sys.ran[0].0, "PROG.BIN");
@@ -563,7 +718,7 @@ mod tests {
             c.sys.program_mem[i] = (i % 256) as u8;
         }
         c.execute("SAVE 2 OUT.BIN");
-        let data = c.sys.files.get("OUT.BIN").unwrap();
+        let data = c.sys.get(0, "OUT.BIN").unwrap();
         assert_eq!(data.len(), 512);
         assert_eq!(data[0], 0);
         assert_eq!(data[511], 255);
